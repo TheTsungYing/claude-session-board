@@ -6,17 +6,23 @@ Guidance for AI coding agents working on this repo.
 
 `session-board` is a Claude Code mod (a function-hook plugin) that shows every running Claude Code session in one place: who is waiting for you, what each one is doing, how far along it is and roughly how long is left. Clicking a session jumps to it. The target is the desktop Code tab (a Pane and a status-line summary).
 
-Status: design in progress. The repo holds a skeleton only; don't add features until the design is settled.
+Status: the design is settled; work proceeds in batches, starting with the MVP.
 
 ## Layout
 
 ```
 .claude-plugin/marketplace.json   marketplace listing (repo = marketplace)
 plugins/session-board/
-  .claude-plugin/plugin.json      manifest (userConfig and types contract to come)
+  .claude-plugin/plugin.json      manifest: userConfig, types contract
   hooks/hooks.json                points at the hooks module
-  hooks/register.tsx              the hooks module: register(on, options)
+  hooks/register.tsx              the hooks module: register(on, options); every $ call lives here
+  hooks/core.ts                   pure logic: file parsing, turn bookkeeping, board merge, states
+  hooks/i18n.ts                   en / zh-TW strings
+  types/index.d.ts                record shapes and the $.state contract
+  tests/                          core.test.ts (pure logic), plugin.test.ts (hooks against a mocked engine)
 ```
+
+Each session writes its own record to `~/.claude/session-board/<sessionId>.json` and polls every 4 s, merging those records with Claude Code's own `~/.claude/sessions/<pid>.json` (undocumented; the board falls back to the records alone when it can't be read).
 
 ## Workflow
 

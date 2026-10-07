@@ -1,0 +1,379 @@
+import { describe, expect, test } from 'claude-code/testing'
+
+import type { ModRecord, SessionEntry, TurnRecord } from '../types'
+import {
+  MINUTE,
+  SECOND,
+  actionOf,
+  buildBoard,
+  endedTaskIds,
+  detailText,
+  groupRows,
+  lineDelta,
+  newRecord,
+  newTurn,
+  parseBoardArgs,
+  parseModRecord,
+  parsePids,
+  parseSessionEntry,
+  phaseOf,
+  projectFromGitDir,
+  projectOf,
+  readConfig,
+  staleFiles,
+  startTurn,
+  stateOf,
+  statesOf,
+  statusLine,
+  transitions,
+  withAgentCall,
+  withAgentDone,
+  withAgentId,
+  withToolStart,
+} from '../hooks/core'
+import type { BoardInput } from '../hooks/core'
+import { STRINGS } from '../hooks/i18n'
+
+const T0 = 1_700_000_000_000
+const STUCK = 10 * MINUTE
+
+const entry = (over: Partial<SessionEntry> = {}): SessionEntry => ({
+  pid: 100,
+  sessionId: 's1',
+  cwd: 'D:\\Code\\erp',
+  name: 'Invoice export',
+  status: 'idle',
+  statusUpdatedAt: T0,
+  waitingFor: null,
+  entrypoint: 'claude-desktop',
+  hostSessionId: 'local_abc',
+  ...over,
+})
+
+const turn = (over: Partial<TurnRecord> = {}): TurnRecord => ({ ...newTurn('t1', 'Add the invoice export', T0), ...over })
+
+const record = (over: Partial<ModRecord> = {}): ModRecord => ({
+  ...newRecord('s1', 'D:\\Code\\erp', 'erp', T0),
+  heartbeatAt: T0,
+  ...over,
+})
+
+const input = (over: Partial<BoardInput> = {}): BoardInput => ({
+  sessions: [],
+  records: [],
+  alive: null,
+  selfId: 'self',
+  now: T0,
+  stuckMs: STUCK,
+  dismissedAt: 0,
+  ...over,
+})
+
+describe('reading files', () => {
+  test('a sessions file needs pid, sessionId and status', () => {
+    const text = JSON.stringify({
+      pid: 11768,
+      sessionId: 'abc',
+      cwd: 'D:\\x',
+      name: 'Title',
+      status: 'waiting',
+      waitingFor: 'input needed',
+      entrypoint: 'claude-desktop',
+      hostSessionId: 'local_1',
+      statusUpdatedAt: 5,
+      extra: true,
+    })
+    expect(parseSessionEntry(text)).toEqual({
+      pid: 11768,
+      sessionId: 'abc',
+      cwd: 'D:\\x',
+      name: 'Title',
+      status: 'waiting',
+      statusUpdatedAt: 5,
+      waitingFor: 'input needed',
+      entrypoint: 'claude-desktop',
+      hostSessionId: 'local_1',
+    })
+    expect(parseSessionEntry(JSON.stringify({ pid: 1, sessionId: 'a' }))).toBe(null)
+    expect(parseSessionEntry('{not json')).toBe(null)
+    expect(parseSessionEntry('[]')).toBe(null)
+  })
+
+  test('a mod record needs this version', () => {
+    expect(parseModRecord(JSON.stringify(record()))?.sessionId).toBe('s1')
+    expect(parseModRecord(JSON.stringify({ ...record(), v: 2 }))).toBe(null)
+    expect(parseModRecord('')).toBe(null)
+  })
+
+  test('pids come from tasklist CSV or ps', () => {
+    const tasklist = '"System Idle Process","0","Services","0","8 K"\r\n"claude.exe","11768","Console","1","300,000 K"\r\n'
+    expect([...parsePids(tasklist)]).toEqual([11768])
+    expect([...parsePids('    1\n  234\n')]).toEqual([1, 234])
+  })
+
+  test('files older than a day are stale', () => {
+    const files = [
+      { name: 'a.json', mtimeMs: T0 - 25 * 60 * MINUTE },
+      { name: 'b.json', mtimeMs: T0 - MINUTE },
+      { name: 'c.txt', mtimeMs: T0 - 25 * 60 * MINUTE },
+    ]
+    expect(staleFiles(files, T0)).toEqual(['a.json'])
+  })
+})
+
+describe('projects', () => {
+  test('a worktree belongs to its repository', () => {
+    expect(projectOf('D:\\Code\\erp\\.claude\\worktrees\\feat-x')).toBe('erp')
+    expect(projectOf('/home/me/kb')).toBe('kb')
+    expect(projectFromGitDir('D:/Code/erp/.git', 'D:/elsewhere/wt')).toBe('erp')
+    expect(projectFromGitDir('/srv/bare.git', '/srv/wt/kb')).toBe('kb')
+  })
+})
+
+describe('settings and arguments', () => {
+  test('config falls back to defaults', () => {
+    expect(readConfig({})).toEqual({ language: 'en', stuckMinutes: 10, toastOnDone: true })
+    expect(readConfig({ language: 'zh-TW', stuckMinutes: 0, toastOnDone: false })).toEqual({
+      language: 'zh-TW',
+      stuckMinutes: 1,
+      toastOnDone: false,
+    })
+  })
+
+  test('/board lang switches or picks', () => {
+    expect(parseBoardArgs('', 'en')).toEqual({ kind: 'open' })
+    expect(parseBoardArgs('lang', 'en')).toEqual({ kind: 'language', language: 'zh-TW' })
+    expect(parseBoardArgs('lang', 'zh-TW')).toEqual({ kind: 'language', language: 'en' })
+    expect(parseBoardArgs('lang zh', 'en')).toEqual({ kind: 'language', language: 'zh-TW' })
+    expect(parseBoardArgs('lang fr', 'en')).toEqual({ kind: 'unknown' })
+    expect(parseBoardArgs('what', 'en')).toEqual({ kind: 'unknown' })
+  })
+})
+
+describe('tool calls', () => {
+  test('phases follow the tools', () => {
+    expect(phaseOf('Read', {})).toBe('explore')
+    expect(phaseOf('Agent', {})).toBe('explore')
+    expect(phaseOf('Edit', {})).toBe('implement')
+    expect(phaseOf('Bash', { command: 'npm test' })).toBe('verify')
+    expect(phaseOf('Bash', { command: 'claude plugin validate plugins/x' })).toBe('verify')
+    expect(phaseOf('Bash', { command: 'git status' })).toBe('explore')
+    expect(phaseOf('PowerShell', { command: 'git commit -m "x"' })).toBe('wrapup')
+    expect(phaseOf('Bash', { command: 'npm install' })).toBe(null)
+    expect(phaseOf('Bash', { command: 'cd plugins && npx vitest run' })).toBe('verify')
+    expect(phaseOf('Bash', { command: '"/c/x/claude.exe" plugin test plugins/a' })).toBe('verify')
+    expect(phaseOf('Bash', { command: 'cargo test' })).toBe('verify')
+    // A word in a path is no test run.
+    expect(phaseOf('Bash', { command: 'mkdir -p tmp && cp tests/a.ts tmp/' })).toBe(null)
+    expect(phaseOf('Bash', { command: 'ls tests/ && cat docs/check.md' })).toBe('explore')
+    expect(phaseOf('TodoWrite', {})).toBe(null)
+  })
+
+  test('actions read short', () => {
+    expect(actionOf('Edit', { file_path: 'D:\\a\\core.ts' })).toBe('Edit core.ts')
+    expect(actionOf('Bash', { command: 'npm test', description: 'Run the tests' })).toBe('Bash: Run the tests')
+    expect(actionOf('Grep', { pattern: 'TODO' })).toBe('Grep: TODO')
+    expect(actionOf('mcp__github__create_pr', {})).toBe('create_pr')
+  })
+
+  test('an edit counts only the lines it changes', () => {
+    expect(lineDelta('Edit', { old_string: 'a\nb\nc', new_string: 'a\nB\nc' })).toEqual({ added: 1, removed: 1 })
+    expect(lineDelta('Edit', { old_string: 'a', new_string: 'a\nb\nc' })).toEqual({ added: 2, removed: 0 })
+    expect(lineDelta('Write', { content: 'x\ny\n' })).toEqual({ added: 2, removed: 0 })
+    expect(lineDelta('Read', { file_path: 'x' })).toEqual({ added: 0, removed: 0 })
+  })
+
+  test('a tool call moves the turn on', () => {
+    const t = withToolStart(turn(), 'Edit', { file_path: 'x/a.ts' }, T0 + SECOND)
+    expect(t.toolCount).toBe(1)
+    expect(t.phase).toBe('implement')
+    expect(t.lastActivityAt).toBe(T0 + SECOND)
+    expect(t.recent.map(r => r.label)).toEqual(['Edit a.ts'])
+    // A call that says nothing about the phase keeps it.
+    expect(withToolStart(t, 'Bash', { command: 'npm install' }, T0).phase).toBe('implement')
+  })
+
+  test('agents are counted from the Agent call to their completion', () => {
+    let t = withAgentCall(withToolStart(turn(), 'Agent', { description: 'Search the repo' }, T0), 'tu1')
+    t = withAgentCall(withToolStart(t, 'Agent', { description: 'Read docs' }, T0), 'tu2')
+    expect(t.agents.map(a => a.description)).toEqual(['Search the repo', 'Read docs'])
+
+    // A foreground agent finishes before its call resolves.
+    t = withAgentId(t, 'tu1', 'ag1', new Set(['ag1']))
+    // A background one finishes later.
+    t = withAgentId(t, 'tu2', 'ag2', new Set(['ag1']))
+    expect(t.agents.map(a => a.isDone)).toEqual([true, false])
+    t = withAgentDone(t, 'ag2')
+    expect(t.agents.map(a => a.isDone)).toEqual([true, true])
+  })
+
+  test('task notices name the subagents that ended', () => {
+    const text =
+      '<task-notification>\n<task-id>a98cc228365278041</task-id>\n<status>completed</status>\n</task-notification>\n' +
+      'and <task-notification><task-id>b2</task-id></task-notification> <task-id>loose</task-id>'
+    expect(endedTaskIds(text)).toEqual(['a98cc228365278041', 'b2'])
+    expect(endedTaskIds('nothing here')).toEqual([])
+  })
+
+  test('a task notice carries the last turn on', () => {
+    const ended = turn({ endedAt: T0 + MINUTE, toolCount: 3, added: 10 })
+    expect(startTurn(ended, 't2', 'Fix the bug', T0 + 2 * MINUTE).added).toBe(0)
+    const carried = startTurn(ended, 't2', '<task-notification>done</task-notification>', T0 + 2 * MINUTE)
+    expect(carried.added).toBe(10)
+    expect(carried.endedAt).toBe(null)
+    expect(carried.startedAt).toBe(T0)
+  })
+})
+
+describe('states', () => {
+  test('waiting, from the sessions file or at once from the mod', () => {
+    expect(stateOf(entry({ status: 'waiting' }), null, T0, STUCK, 0)).toBe('waiting')
+    const asking = record({ turn: turn(), waiting: { since: T0 + SECOND, tool: 'Bash' } })
+    expect(stateOf(entry({ status: 'busy' }), asking, T0 + 2 * SECOND, STUCK, 0)).toBe('waiting')
+    // The sessions file moved on after the dialog: auto mode approved it.
+    expect(stateOf(entry({ status: 'busy', statusUpdatedAt: T0 + 3 * SECOND }), asking, T0 + 4 * SECOND, STUCK, 0)).toBe('running')
+  })
+
+  test('running turns stall into stuck', () => {
+    const r = record({ turn: turn({ lastActivityAt: T0 }), heartbeatAt: T0 + 9 * MINUTE })
+    expect(stateOf(entry({ status: 'busy' }), r, T0 + 9 * MINUTE, STUCK, 0)).toBe('running')
+    expect(stateOf(entry({ status: 'busy' }), { ...r, heartbeatAt: T0 + 11 * MINUTE }, T0 + 11 * MINUTE, STUCK, 0)).toBe('stuck')
+  })
+
+  test('without the mod, busy is running and idle is hidden', () => {
+    expect(stateOf(entry({ status: 'busy' }), null, T0, STUCK, 0)).toBe('running')
+    expect(stateOf(entry({ status: 'idle' }), null, T0, STUCK, 0)).toBe(null)
+  })
+
+  test('done shows for 30 minutes, only for work, until dismissed', () => {
+    const work = record({ turn: turn({ endedAt: T0, toolCount: 4 }), heartbeatAt: T0 + 29 * MINUTE })
+    expect(stateOf(entry(), work, T0 + 29 * MINUTE, STUCK, 0)).toBe('done')
+    expect(stateOf(entry(), { ...work, heartbeatAt: T0 + 31 * MINUTE }, T0 + 31 * MINUTE, STUCK, 0)).toBe(null)
+    expect(stateOf(entry(), work, T0 + MINUTE, STUCK, T0)).toBe(null)
+    const chat = record({ turn: turn({ endedAt: T0, toolCount: 0 }) })
+    expect(stateOf(entry(), chat, T0, STUCK, 0)).toBe(null)
+    const aborted = record({ turn: turn({ endedAt: T0, toolCount: 2, isAborted: true }) })
+    expect(stateOf(entry(), aborted, T0, STUCK, 0)).toBe(null)
+  })
+
+  test('background agents keep a finished turn running', () => {
+    const t = turn({ endedAt: T0, toolCount: 1, agents: [{ id: 'tu', description: 'x', agentId: 'a', isDone: false }] })
+    expect(stateOf(entry(), record({ turn: t }), T0 + MINUTE, STUCK, 0)).toBe('running')
+    // Quiet past the stuck threshold: the end was missed, call it done.
+    expect(stateOf(entry(), record({ turn: t, heartbeatAt: T0 + 11 * MINUTE }), T0 + 11 * MINUTE, STUCK, 0)).toBe('done')
+  })
+
+  test('a missed turn end is caught by the sessions file', () => {
+    const r = record({ turn: turn({ lastActivityAt: T0 }) })
+    expect(stateOf(entry({ status: 'idle', statusUpdatedAt: T0 + MINUTE }), r, T0 + MINUTE, STUCK, 0)).toBe(null)
+  })
+
+  test('no heartbeat for two minutes while working is offline', () => {
+    const r = record({ turn: turn(), heartbeatAt: T0 })
+    expect(stateOf(entry({ status: 'busy' }), r, T0 + 3 * MINUTE, STUCK, 0)).toBe('offline')
+    const idle = record({ turn: turn({ endedAt: T0 }), heartbeatAt: T0 })
+    expect(stateOf(entry(), idle, T0 + 3 * MINUTE, STUCK, 0)).toBe(null)
+  })
+})
+
+describe('the board', () => {
+  test('merges files, drops closed sessions and dead processes', () => {
+    const rows = buildBoard(
+      input({
+        sessions: [
+          entry({ sessionId: 's1', status: 'busy' }),
+          entry({ sessionId: 's2', pid: 200, status: 'busy', name: 'Dead one' }),
+        ],
+        records: [record({ sessionId: 's1', turn: turn() }), record({ sessionId: 'gone', turn: turn() })],
+        alive: new Set([100]),
+        now: T0 + MINUTE,
+        selfId: 's1',
+      }),
+    )
+    expect(rows.map(r => [r.sessionId, r.state, r.isSelf, r.elapsedMin])).toEqual([['s1', 'running', true, 1]])
+  })
+
+  test('falls back to the mod records when the sessions files cannot be read', () => {
+    const rows = buildBoard(
+      input({
+        sessions: null,
+        records: [record({ sessionId: 's1', turn: turn() }), record({ sessionId: 's9', endedAt: T0, turn: turn() })],
+      }),
+    )
+    expect(rows.map(r => r.sessionId)).toEqual(['s1'])
+    expect(rows[0]?.title).toBe('Add the invoice export')
+  })
+
+  test('waiting first, then by project and state', () => {
+    const rows = buildBoard(
+      input({
+        sessions: [
+          entry({ sessionId: 'a', cwd: 'D:\\kb', status: 'busy', name: 'Search' }),
+          entry({ sessionId: 'b', cwd: 'D:\\erp', status: 'busy', name: 'Rounding' }),
+          entry({ sessionId: 'c', cwd: 'D:\\kb', status: 'waiting', name: 'Offer form' }),
+        ],
+      }),
+    )
+    const { waiting, groups } = groupRows(rows)
+    expect(waiting.map(r => r.title)).toEqual(['Offer form'])
+    expect(groups.map(g => g.project)).toEqual(['erp', 'kb'])
+    expect(statusLine(rows)).toBe('🔴1 🟡2')
+    expect(statusLine([])).toBe(undefined)
+  })
+
+  test('a placeholder title gives way to the prompt', () => {
+    const rows = buildBoard(
+      input({ sessions: [entry({ name: 'New session', status: 'busy' })], records: [record({ turn: turn() })] }),
+    )
+    expect(rows[0]?.title).toBe('Add the invoice export')
+  })
+
+  test('toasts for another session that starts waiting or finishes', () => {
+    const base = input({ sessions: [entry({ status: 'busy' })], records: [record({ turn: turn() })] })
+    const before = statesOf(buildBoard(base))
+    const waiting = buildBoard({ ...base, sessions: [entry({ status: 'waiting' })] })
+    expect(transitions(before, waiting).map(t => t.kind)).toEqual(['waiting'])
+    const done = buildBoard({
+      ...base,
+      sessions: [entry({ status: 'idle' })],
+      records: [record({ turn: turn({ endedAt: T0, toolCount: 2 }) })],
+    })
+    expect(transitions(before, done).map(t => t.kind)).toEqual(['done'])
+    expect(transitions(null, done)).toEqual([])
+    expect(transitions(before, done.map(r => ({ ...r, isSelf: true })))).toEqual([])
+  })
+
+  test('the detail line reads in both languages', () => {
+    const [row] = buildBoard(
+      input({
+        sessions: [entry({ status: 'busy' })],
+        records: [
+          record({
+            heartbeatAt: T0 + 12 * MINUTE,
+            turn: turn({
+              phase: 'implement',
+              added: 120,
+              removed: 34,
+              agents: [
+                { id: 'a', description: 'x', agentId: 'a', isDone: true },
+                { id: 'b', description: 'y', agentId: null, isDone: false },
+              ],
+            }),
+          }),
+        ],
+        now: T0 + 12 * MINUTE,
+        stuckMs: 60 * MINUTE,
+      }),
+    )
+    expect(row === undefined ? '' : detailText(row, STRINGS.en)).toBe('implementing · agents 1/2 · 12m · +120 −34')
+    expect(row === undefined ? '' : detailText(row, STRINGS['zh-TW'])).toBe('實作中 · 代理 1/2 · 12 分 · +120 −34')
+
+    const [asking] = buildBoard(
+      input({
+        sessions: [entry({ status: 'busy' })],
+        records: [record({ turn: turn(), waiting: { since: T0, tool: 'Bash' } })],
+      }),
+    )
+    expect(asking === undefined ? '' : detailText(asking, STRINGS['zh-TW'])).toBe('等你授權：Bash · 0 分')
+  })
+})

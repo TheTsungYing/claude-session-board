@@ -1,6 +1,30 @@
 {
   "name": "session-board",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "description": "Shows every running Claude Code session's status, phase and progress in one place",
-  "author": { "name": "TsungYing", "url": "https://github.com/TheTsungYing" }
+  "author": { "name": "TsungYing", "url": "https://github.com/TheTsungYing" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "language": {
+      "type": "string",
+      "title": "Language",
+      "description": "Display language: en or zh-TW",
+      "default": "en",
+      "options": ["en", "zh-TW"]
+    },
+    "stuckMinutes": {
+      "type": "number",
+      "title": "Stuck after (minutes)",
+      "description": "A running session with no new tool call for this long shows as stuck",
+      "default": 10,
+      "min": 1,
+      "max": 1440
+    },
+    "toastOnDone": {
+      "type": "boolean",
+      "title": "Toast when a session finishes",
+      "description": "Show a toast when another session finishes its work",
+      "default": true
+    }
+  }
 }
