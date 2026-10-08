@@ -31,10 +31,25 @@ const PANE = {
   },
 }
 
+/** The band above the prompt, as desktop asks the plugin to draw it. */
+const BAND = {
+  plugin: 'session-board',
+  surface: 'desktop' as const,
+  component: 'AbovePrompt' as const,
+  props: {
+    hasSurvey: false,
+    isWorking: false,
+    maxRows: 10,
+    bodyColumns: 100,
+    scroll: { offset: 0, bodyRows: 10 },
+    view: {},
+  },
+}
+
 /** Beneath the plugin: a clock, a store, a file system in memory and the screen. */
-const world = (on: On) => {
+const world = (on: On, store: Record<string, unknown> = {}) => {
   const clock = mock.clock(on, { now: T0 })
-  mock.store(on)
+  mock.store(on, store)
   mock.env(on, { USERPROFILE: HOME, OS: 'Windows_NT' })
   const files = new Map<string, { text: string; mtimeMs: number }>()
   const status: (string | undefined)[] = []
@@ -59,6 +74,11 @@ const world = (on: On) => {
     return { value: { isPlaced: true } }
   })
   on('ui.panes', async () => ({ value: [] }))
+  // Another plugin's band, beneath this one's.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e) => {
+    const { Text } = $.ui.resolve(e)
+    return Text({ children: 'beneath' })
+  })
   on('turn.start', async ($, e) => ({ turnId: e.turnId }))
   on('process.run', async ($, e) => {
     ran.push([...e.argv])
@@ -168,4 +188,81 @@ test('a working row draws its phase bar', async ($, on) => {
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ key: 'bar-self' })).not.toBe(undefined)
   await ui.unmount()
+})
+
+test('having used /board before no longer opens the board at start', async ($, on) => {
+  const { clock, opened, session } = world(on, { autoOpen: true })
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(opened).toEqual([])
+})
+
+test('the board opens at start when set to', async ($, on) => {
+  const { clock, opened, session } = world(on, { settings: { autoOpen: true } })
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(opened).toEqual(['session-board'])
+})
+
+test('the band shows the session waiting for you and opens the board', async ($, on) => {
+  const { clock, opened, ran, session } = world(on)
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  session(2, { sessionId: 'other', name: 'Offer form', status: 'busy', statusUpdatedAt: T0, hostSessionId: 'local_x' })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  // Only running: nothing needs you, so the band stays empty.
+  let ui = await $.ui.mount(BAND)
+  expect(await ui.find({ key: 'band' })).toBe(undefined)
+  await ui.unmount()
+
+  session(2, { sessionId: 'other', name: 'Offer form', status: 'waiting', waitingFor: 'input needed', statusUpdatedAt: T0 + 6 * SECOND, hostSessionId: 'local_x' })
+  await clock.advance(5 * SECOND)
+
+  ui = await $.ui.mount(BAND)
+  expect(await ui.find({ text: 'waiting for your input' })).not.toBe(undefined)
+  // Drawn above whatever is beneath, not in its place.
+  expect(await ui.find({ text: /^beneath$/ })).not.toBe(undefined)
+  await ui.press({ key: 'band-jump' })
+  expect(ran.at(-1)).toEqual(['explorer.exe', 'claude://claude.ai/epitaxy/local_x'])
+  await ui.press({ key: 'band-board' })
+  expect(opened).toContain('session-board')
+  await ui.unmount()
+})
+
+test('the settings section turns the band off for every session', async ($, on) => {
+  const { clock, session } = world(on, { settings: { band: 'always' } })
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  let band = await $.ui.mount(BAND)
+  expect(await band.find({ text: 'No other session is working' })).not.toBe(undefined)
+  await band.unmount()
+
+  const pane = await $.ui.mount(PANE)
+  expect(await pane.find({ key: 'set-band' })).toBe(undefined)
+  await pane.press({ key: 'settings' })
+  await pane.select({ key: 'set-band', value: 'off' })
+  await pane.unmount()
+
+  band = await $.ui.mount(BAND)
+  expect(await band.find({ key: 'band' })).toBe(undefined)
+  await band.unmount()
+})
+
+test('the settings section switches the language', async ($, on) => {
+  const { clock } = world(on)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const pane = await $.ui.mount(PANE)
+  await pane.press({ key: 'settings' })
+  await pane.select({ key: 'set-language', value: 'zh-TW' })
+  expect(await pane.find({ text: '目前沒有執行中或剛完成的 session。' })).not.toBe(undefined)
+  await pane.unmount()
 })

@@ -1,4 +1,4 @@
-import type { Language, Phase } from '../types'
+import type { BandMode, Language, Phase } from '../types'
 
 export type Strings = {
   paneTitle: string
@@ -38,6 +38,20 @@ export type Strings = {
   toastDone: (title: string) => string
   /** The latest action and when it began. */
   actionAt: (action: string, when: string) => string
+  /** The band: several sessions wait, nothing else to show, the button that opens the board. */
+  bandWaiting: (n: number) => string
+  bandIdle: string
+  openBoard: string
+  /** The settings section. */
+  settings: string
+  settingLanguage: string
+  settingBand: string
+  bandModes: Record<BandMode, string>
+  settingAutoOpen: string
+  settingToastOnDone: string
+  settingStuck: string
+  on: string
+  off: string
 }
 
 export const LANGUAGE_NAMES: Record<Language, string> = { en: 'English', 'zh-TW': '繁體中文' }
@@ -74,6 +88,18 @@ const en: Strings = {
   toastWaiting: (title, reason) => `“${title}” ${reason}`,
   toastDone: title => `“${title}” finished`,
   actionAt: (action, when) => `${action} (${when})`,
+  bandWaiting: n => `${n} sessions are waiting for you`,
+  bandIdle: 'No other session is working',
+  openBoard: 'Board',
+  settings: 'Settings',
+  settingLanguage: 'Language',
+  settingBand: 'Band above the prompt',
+  bandModes: { auto: 'When needed', always: 'Always', off: 'Off' },
+  settingAutoOpen: 'Open the board when a session starts',
+  settingToastOnDone: 'Toast when a session finishes',
+  settingStuck: 'Stuck after',
+  on: 'On',
+  off: 'Off',
 }
 
 const zhTW: Strings = {
@@ -108,6 +134,18 @@ const zhTW: Strings = {
   toastWaiting: (title, reason) => `「${title}」${reason}`,
   toastDone: title => `「${title}」完成了`,
   actionAt: (action, when) => `${action}（${when}）`,
+  bandWaiting: n => `${n} 個 session 在等你`,
+  bandIdle: '沒有其他 session 在工作',
+  openBoard: '看板',
+  settings: '設定',
+  settingLanguage: '語言',
+  settingBand: '輸入框上方橫帶',
+  bandModes: { auto: '有事才出現', always: '永遠顯示', off: '不顯示' },
+  settingAutoOpen: '開 session 時自動打開看板',
+  settingToastOnDone: '完成時跳通知',
+  settingStuck: '卡住門檻',
+  on: '開',
+  off: '關',
 }
 
 export const STRINGS: Record<Language, Strings> = { en, 'zh-TW': zhTW }

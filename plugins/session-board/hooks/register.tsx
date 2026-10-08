@@ -1,15 +1,19 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Board, BoardRow, Language, ModRecord, SessionEntry, TurnRecord } from '../types'
+import type { Board, BoardRow, ModRecord, SessionEntry, Settings, TurnRecord } from '../types'
 import {
+  BAND_MODES,
   DISMISSED_FILE,
   HEARTBEAT_MS,
   MINUTE,
   PID_CHECK_MS,
   POLL_MS,
   ICONS,
+  LANGUAGES,
   actionText,
+  bandOf,
+  bandText,
   buildBoard,
   detailText,
   endedTaskIds,
@@ -19,10 +23,10 @@ import {
   newRecord,
   parseBoardArgs,
   parseDismissed,
-  parseLanguage,
   parseModRecord,
   parsePids,
   parseSessionEntry,
+  parseSettings,
   phaseBar,
   projectFromGitDir,
   projectOf,
@@ -31,28 +35,31 @@ import {
   staleFiles,
   statesOf,
   statusLine,
+  stuckChoices,
   transitions,
   waitingText,
   withAgentCall,
   withAgentDone,
   withAgentId,
   withLines,
+  withSetting,
   withToolStart,
 } from './core'
 import { LANGUAGE_NAMES, STRINGS } from './i18n'
 
-const EMPTY_BOARD: Board = { rows: [], language: 'en', hasSessionsFile: true }
+const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), hasSessionsFile: true }
 
 const board = atom({ plugin: 'session-board', key: 'board' } as const, EMPTY_BOARD)
 // One member per session id: whether its details are open.
 const expanded = { plugin: 'session-board', key: 'expanded' } as const
+const settingsOpen = atom({ plugin: 'session-board', key: 'settingsOpen' } as const, false)
 
 /** The pane's id, and the command that opens it. */
 const PANE = 'session-board'
 const COMMAND = 'board'
 
-/** `$.store` keys: whether `/board` was ever run (the pane then opens at start), and a language picked with `/board lang`. */
-const STORE_AUTO_OPEN = 'autoOpen'
+/** `$.store` keys: the settings section's picks, and a language picked with `/board lang` before it existed. */
+const STORE_SETTINGS = 'settings'
 const STORE_LANGUAGE = 'language'
 
 /** Actions and agents the details list. */
@@ -64,9 +71,9 @@ const quietly = (work: Promise<unknown> | undefined): void => {
 }
 
 export const register: Register = (on, options) => {
-  const config = readConfig(options)
-  let language: Language = config.language
-  let strings = STRINGS[language]
+  const defaults = readConfig(options)
+  let settings: Settings = defaults
+  let strings = STRINGS[settings.language]
   // This session's record, written to its file whenever it changes.
   let record: ModRecord | null = null
   // Subagents that have ended; their Agent call may resolve later.
@@ -78,7 +85,11 @@ export const register: Register = (on, options) => {
   let syncId: (() => Promise<void>) | null = null
   let refreshBranch: (() => Promise<void>) | null = null
   let dismiss: (() => Promise<void>) | null = null
-  let setLanguage: ((picked: Language) => Promise<void>) | null = null
+  let jumpTo: ((row: BoardRow) => Promise<void>) | null = null
+  let changeSetting: ((field: keyof Settings, value: string) => Promise<Settings | null>) | null = null
+
+  // A board written before settings existed (an older copy, or state kept over a reload) has none.
+  const settingsOf = (view: Board): Settings => (view as Partial<Board>).settings ?? settings
 
   const change = (fn: (r: ModRecord) => ModRecord) => {
     if (record !== null) {
@@ -104,8 +115,11 @@ export const register: Register = (on, options) => {
     const sessionsDir = joinPath(home, '.claude', 'sessions')
     const cwd = await $.session.cwd()
     let project = projectOf(cwd)
-    language = parseLanguage(await $.store.get(STORE_LANGUAGE)) ?? config.language
-    strings = STRINGS[language]
+    const loadSettings = async () => {
+      settings = parseSettings(await $.store.get(STORE_SETTINGS), defaults, await $.store.get(STORE_LANGUAGE))
+      strings = STRINGS[settings.language]
+    }
+    await loadSettings()
 
     await $.command.register({ name: COMMAND, description: strings.commandDescription })
 
@@ -223,9 +237,8 @@ export const register: Register = (on, options) => {
       isPolling = true
       try {
         const at = await $.clock.now()
-        // Another session's /board lang reaches this one here.
-        language = parseLanguage(await $.store.get(STORE_LANGUAGE)) ?? config.language
-        strings = STRINGS[language]
+        // Another session's settings reach this one here.
+        await loadSettings()
 
         let sessions: SessionEntry[] | null
         try {
@@ -261,18 +274,18 @@ export const register: Register = (on, options) => {
           alive,
           selfId: own?.sessionId ?? '',
           now: at,
-          stuckMs: config.stuckMinutes * MINUTE,
+          stuckMs: settings.stuckMinutes * MINUTE,
           dismissedAt,
         })
 
         // Only the session on screen shows its toasts, so every session sends them.
         for (const t of transitions(before, rows)) {
           if (t.kind === 'waiting') $.ui.toast(strings.toastWaiting(t.row.title, waitingText(t.row, strings)))
-          else if (config.toastOnDone) $.ui.toast(strings.toastDone(t.row.title))
+          else if (settings.toastOnDone) $.ui.toast(strings.toastDone(t.row.title))
         }
         before = statesOf(rows)
 
-        const view: Board = { rows, language, hasSessionsFile: sessions !== null }
+        const view: Board = { rows, settings, hasSessionsFile: sessions !== null }
         const json = JSON.stringify(view)
         if (json !== shownBoard) {
           shownBoard = json
@@ -294,13 +307,29 @@ export const register: Register = (on, options) => {
       await poll?.()
     }
 
-    setLanguage = async picked => {
-      await $.store.set(STORE_LANGUAGE, picked)
-      language = picked
-      strings = STRINGS[picked]
-      await $.command.register({ name: COMMAND, description: strings.commandDescription })
-      if ((await $.ui.panes()).some(p => p.id === PANE)) await $.ui.open({ id: PANE, title: strings.paneTitle })
+    jumpTo = async row => {
+      const url = `claude://claude.ai/epitaxy/${row.hostSessionId}`
+      try {
+        await $.process.run(isWindows ? ['explorer.exe', url] : ['open', url], { timeoutMs: 10_000 })
+      } catch {
+        // explorer.exe reports 1 either way; nothing to tell.
+      }
+    }
+
+    // Read again first: another session may have changed a setting since the last poll.
+    changeSetting = async (field, value) => {
+      await loadSettings()
+      const picked = withSetting(settings, field, value)
+      if (picked === null) return null
+      const wasLanguage = settings.language
+      await $.store.set(STORE_SETTINGS, picked)
+      await loadSettings()
+      if (settings.language !== wasLanguage) {
+        await $.command.register({ name: COMMAND, description: strings.commandDescription })
+        if ((await $.ui.panes()).some(p => p.id === PANE)) await $.ui.open({ id: PANE, title: strings.paneTitle })
+      }
       await poll?.()
+      return settings
     }
 
     $.clock.every(POLL_MS, () => quietly(poll?.()))
@@ -321,12 +350,12 @@ export const register: Register = (on, options) => {
       await refreshBranch?.()
       await poll?.()
 
-      // After /board was used once, the board opens in every desktop session.
+      // Only when the settings ask for it: the band and /board open it otherwise.
       // Set by the poll above; TypeScript cannot see a closure assign it.
       const entry = selfEntry as SessionEntry | null
       const isDesktop = e.surface === 'desktop' || entry?.entrypoint === 'claude-desktop'
       const isShown = (await $.ui.panes()).some(p => p.id === PANE)
-      if (isDesktop && !isShown && (await $.store.get(STORE_AUTO_OPEN)) === true) {
+      if (isDesktop && !isShown && settings.autoOpen) {
         await $.ui.open({ id: PANE, title: strings.paneTitle })
       }
 
@@ -359,16 +388,15 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: COMMAND }, async ($, e) => {
-    const asked = parseBoardArgs(e.args, language)
+    const asked = parseBoardArgs(e.args, settings.language)
 
     if (asked.kind === 'unknown') return { text: strings.usage(COMMAND) }
 
     if (asked.kind === 'language') {
-      await setLanguage?.(asked.language)
+      await changeSetting?.('language', asked.language)
       return { text: STRINGS[asked.language].languageSet(LANGUAGE_NAMES[asked.language]) }
     }
 
-    await $.store.set(STORE_AUTO_OPEN, true)
     const opened = await $.ui.open({ id: PANE, title: strings.paneTitle })
     quietly(poll?.())
 
@@ -461,22 +489,64 @@ export const register: Register = (on, options) => {
     return ran
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+  // The band above the prompt: the other session that needs you, folded
+  // above whatever another plugin draws there.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
     const view = await read($, board)
-    const s = STRINGS[view.language]
+    const st = settingsOf(view)
+    const band = bandOf(view.rows, st.band)
+    if (band === null) return next(e)
+
+    const below = await next(e)
+    const { Box, Text, Button } = $.ui.resolve(e)
+    const s = STRINGS[st.language]
+    const lead = band.waitingCount > 1 ? null : band.lead
+    const text = bandText(band, s)
+    const tone = band.waitingCount > 0 ? 'error' : band.lead?.state === 'stuck' ? 'warning' : undefined
+    const canJump = lead !== null && !lead.isTerminal && lead.hostSessionId !== null
+    const isDoneLead = band.waitingCount === 0 && band.lead?.state === 'done'
+
+    return (
+      <Box key="session-board" flexDirection="column">
+        <Box key="band" flexDirection="row" gap={1}>
+          {band.lead !== null ? <Text>{ICONS[band.lead.state]}</Text> : null}
+          {lead !== null && canJump ? (
+            <Button key="band-jump" plain label={lead.title} onPress={() => quietly(jumpTo?.(lead))} />
+          ) : lead !== null ? (
+            <Text>{lead.title}</Text>
+          ) : null}
+          {text !== null ? <Text color={tone}>{text}</Text> : null}
+          {band.lead === null ? <Text dimColor>{band.summary ?? s.bandIdle}</Text> : null}
+          {band.lead !== null && band.summary !== undefined ? <Text dimColor>· {band.summary}</Text> : null}
+          {isDoneLead ? (
+            <Button key="band-dismiss" plain dimColor label={s.dismiss} onPress={() => quietly(dismiss?.())} />
+          ) : null}
+          <Button
+            key="band-board"
+            plain
+            dimColor
+            label={s.openBoard}
+            onPress={() => quietly($.ui.open({ id: PANE, title: s.paneTitle }))}
+          />
+        </Box>
+        {below}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button } = elements
+    // Mobile draws no Select: no settings there.
+    const Select = 'Select' in elements ? elements.Select : null
+    const view = await read($, board)
+    const st = settingsOf(view)
+    const s = STRINGS[st.language]
     const { waiting, groups } = groupRows(view.rows)
     const isOpen = new Map<string, boolean>()
     for (const row of view.rows) isOpen.set(row.sessionId, (await read($, { ...expanded, id: row.sessionId })) === true)
-
-    const jump = (row: BoardRow) => async () => {
-      const url = `claude://claude.ai/epitaxy/${row.hostSessionId}`
-      try {
-        await $.process.run(isWindows ? ['explorer.exe', url] : ['open', url], { timeoutMs: 10_000 })
-      } catch {
-        // explorer.exe reports 1 either way; nothing to tell.
-      }
-    }
+    const isSettingsOpen = await read($, settingsOpen)
 
     const drawRow = (row: BoardRow) => {
       const open = isOpen.get(row.sessionId) === true
@@ -503,7 +573,7 @@ export const register: Register = (on, options) => {
               />
             ) : null}
             {canJump ? (
-              <Button key={`jump-${row.sessionId}`} plain label={row.title} onPress={jump(row)} />
+              <Button key={`jump-${row.sessionId}`} plain label={row.title} onPress={() => quietly(jumpTo?.(row))} />
             ) : (
               <Text bold={row.isSelf}>{row.title}</Text>
             )}
@@ -544,6 +614,11 @@ export const register: Register = (on, options) => {
     }
 
     const hasDone = view.rows.some(r => r.state === 'done')
+    const onOff = [
+      { value: 'on', label: s.on },
+      { value: 'off', label: s.off },
+    ]
+    const pick = (field: keyof Settings) => (value: string) => quietly(changeSetting?.(field, value))
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -565,9 +640,55 @@ export const register: Register = (on, options) => {
             {group.rows.map(drawRow)}
           </Box>
         ))}
-        {hasDone ? (
-          <Box flexDirection="row">
-            <Button key="dismiss" plain dimColor label={s.dismiss} onPress={() => quietly(dismiss?.())} />
+        <Box key="footer" flexDirection="row" gap={2}>
+          {hasDone ? <Button key="dismiss" plain dimColor label={s.dismiss} onPress={() => quietly(dismiss?.())} /> : null}
+          {Select !== null ? (
+            <Button
+              key="settings"
+              plain
+              dimColor
+              label={`⚙ ${s.settings} ${isSettingsOpen ? '▾' : '▸'}`}
+              onPress={() => quietly(update($, settingsOpen, v => !v))}
+            />
+          ) : null}
+        </Box>
+        {isSettingsOpen && Select !== null ? (
+          <Box key="settings-list" flexDirection="column" gap={1}>
+            <Select
+              key="set-language"
+              label={s.settingLanguage}
+              value={st.language}
+              options={LANGUAGES.map(l => ({ value: l, label: LANGUAGE_NAMES[l] }))}
+              onSelect={pick('language')}
+            />
+            <Select
+              key="set-band"
+              label={s.settingBand}
+              value={st.band}
+              options={BAND_MODES.map(m => ({ value: m, label: s.bandModes[m] }))}
+              onSelect={pick('band')}
+            />
+            <Select
+              key="set-auto-open"
+              label={s.settingAutoOpen}
+              value={st.autoOpen ? 'on' : 'off'}
+              options={onOff}
+              onSelect={pick('autoOpen')}
+            />
+            <Select
+              key="set-toast-done"
+              label={s.settingToastOnDone}
+              value={st.toastOnDone ? 'on' : 'off'}
+              options={onOff}
+              onSelect={pick('toastOnDone')}
+            />
+            <Select
+              key="set-stuck"
+              label={s.settingStuck}
+              value={String(st.stuckMinutes)}
+              options={stuckChoices(st.stuckMinutes).map(n => ({ value: String(n), label: s.minutes(n) }))}
+              onSelect={pick('stuckMinutes')}
+            />
           </Box>
         ) : null}
       </Box>

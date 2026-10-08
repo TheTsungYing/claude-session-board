@@ -1,11 +1,13 @@
 import type {
   AgentRecord,
+  BandMode,
   BoardRow,
   Language,
   ModRecord,
   Phase,
   RowState,
   SessionEntry,
+  Settings,
   TurnRecord,
 } from '../types'
 import type { Strings } from './i18n'
@@ -39,12 +41,6 @@ export const DISMISSED_FILE = '_dismissed.json'
 
 // ---- Settings
 
-export type Config = {
-  language: Language
-  stuckMinutes: number
-  toastOnDone: boolean
-}
-
 const clamp = (value: unknown, fallback: number, min: number, max: number): number =>
   typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback
 
@@ -57,11 +53,65 @@ export const parseLanguage = (value: unknown): Language | null => {
   return null
 }
 
-export const readConfig = (options: Readonly<Record<string, unknown>>): Config => ({
+export const BAND_MODES: readonly BandMode[] = ['auto', 'always', 'off']
+
+const parseBandMode = (value: unknown): BandMode | null =>
+  BAND_MODES.find(m => m === value) ?? null
+
+/** The stuck thresholds the settings section offers, in minutes. */
+export const STUCK_CHOICES: readonly number[] = [5, 10, 20, 30]
+
+const bool = (value: unknown, fallback: boolean): boolean => (typeof value === 'boolean' ? value : fallback)
+
+/** The settings `userConfig` gives: the defaults until the board's settings section changes one. */
+export const readConfig = (options: Readonly<Record<string, unknown>>): Settings => ({
   language: parseLanguage(options.language) ?? 'en',
+  band: parseBandMode(options.band) ?? 'auto',
+  autoOpen: bool(options.autoOpen, false),
+  toastOnDone: bool(options.toastOnDone, true),
   stuckMinutes: clamp(options.stuckMinutes, 10, 1, 24 * 60),
-  toastOnDone: typeof options.toastOnDone === 'boolean' ? options.toastOnDone : true,
 })
+
+/**
+ * The settings in effect: what the settings section stored over the
+ * defaults, field by field. A language picked with `/board lang` before the
+ * settings section existed is `legacyLanguage`.
+ */
+export const parseSettings = (stored: unknown, defaults: Settings, legacyLanguage: unknown = null): Settings => {
+  const o = typeof stored === 'object' && stored !== null ? (stored as Record<string, unknown>) : {}
+  return {
+    language: parseLanguage(o.language) ?? parseLanguage(legacyLanguage) ?? defaults.language,
+    band: parseBandMode(o.band) ?? defaults.band,
+    autoOpen: bool(o.autoOpen, defaults.autoOpen),
+    toastOnDone: bool(o.toastOnDone, defaults.toastOnDone),
+    stuckMinutes: clamp(o.stuckMinutes, defaults.stuckMinutes, 1, 24 * 60),
+  }
+}
+
+/** A pick in the settings section, as its Select hands it over; null when it does not fit the field. */
+export const withSetting = (settings: Settings, field: keyof Settings, value: string): Settings | null => {
+  switch (field) {
+    case 'language': {
+      const language = parseLanguage(value)
+      return language === null ? null : { ...settings, language }
+    }
+    case 'band': {
+      const band = parseBandMode(value)
+      return band === null ? null : { ...settings, band }
+    }
+    case 'autoOpen':
+    case 'toastOnDone':
+      return value === 'on' || value === 'off' ? { ...settings, [field]: value === 'on' } : null
+    case 'stuckMinutes': {
+      const n = Number(value)
+      return Number.isInteger(n) && n >= 1 && n <= 24 * 60 ? { ...settings, stuckMinutes: n } : null
+    }
+  }
+}
+
+/** The stuck thresholds to offer: the usual ones and the one in effect. */
+export const stuckChoices = (current: number): number[] =>
+  [...new Set([...STUCK_CHOICES, current])].sort((a, b) => a - b)
 
 /** `/board` arguments: nothing opens the pane; `lang [en|zh-TW]` switches the language. */
 export type BoardArgs = { kind: 'open' } | { kind: 'language'; language: Language } | { kind: 'unknown' }
@@ -508,6 +558,28 @@ export const statusLine = (rows: readonly BoardRow[]): string | undefined => {
   return parts.length === 0 ? undefined : parts.join(' ')
 }
 
+/**
+ * The band above the prompt: the other session that needs you most (one
+ * waiting, else stuck, else finished) and a count of the rest. Null when the
+ * band is off, or set to show only when needed and nothing is.
+ */
+export type Band = {
+  lead: BoardRow | null
+  /** Other sessions waiting for you; above one, the band counts them instead of naming one. */
+  waitingCount: number
+  /** The status line over the other sessions. */
+  summary: string | undefined
+}
+
+export const bandOf = (rows: readonly BoardRow[], mode: BandMode): Band | null => {
+  if (mode === 'off') return null
+  const others = rows.filter(r => !r.isSelf)
+  const waiting = others.filter(r => r.state === 'waiting')
+  const lead = waiting[0] ?? others.find(r => r.state === 'stuck') ?? others.find(r => r.state === 'done') ?? null
+  if (mode === 'auto' && lead === null) return null
+  return { lead, waitingCount: waiting.length, summary: statusLine(others) }
+}
+
 export type Transition = { kind: 'waiting' | 'done'; row: BoardRow }
 
 /**
@@ -541,6 +613,16 @@ export const waitingText = (row: BoardRow, s: Strings): string => {
   if (row.waitingTool !== null) return s.waitApprove(row.waitingTool)
   if (row.waitingFor === null || /^input needed$/i.test(row.waitingFor)) return s.waitInput
   return s.waitFor(row.waitingFor)
+}
+
+/** What the band says about its lead row, after the title; the whole text when several wait. */
+export const bandText = (band: Band, s: Strings): string | null => {
+  const row = band.lead
+  if (band.waitingCount > 1) return s.bandWaiting(band.waitingCount)
+  if (row === null) return null
+  if (row.state === 'waiting') return waitingText(row, s)
+  if (row.state === 'stuck') return s.stuck(s.minutes(row.sinceMin ?? 0))
+  return s.done
 }
 
 /** The row's second line: phase, agents, time, lines changed. */

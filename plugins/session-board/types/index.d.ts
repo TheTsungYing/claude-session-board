@@ -1,5 +1,18 @@
 export type Language = 'en' | 'zh-TW'
 
+/** The band above the prompt: only when another session needs you, always, or never. */
+export type BandMode = 'auto' | 'always' | 'off'
+
+/** What the board's settings section changes, shared by every session through `$.store`. */
+export type Settings = {
+  language: Language
+  band: BandMode
+  /** Open the board when a desktop session starts. */
+  autoOpen: boolean
+  toastOnDone: boolean
+  stuckMinutes: number
+}
+
 /** How far a turn has got, judged from its tool calls. */
 export type Phase = 'explore' | 'implement' | 'verify' | 'wrapup'
 
@@ -107,7 +120,7 @@ export type BoardRow = {
 
 export type Board = {
   rows: BoardRow[]
-  language: Language
+  settings: Settings
   /** False when Claude Code's sessions files could not be read: only sessions with this mod show. */
   hasSessionsFile: boolean
 }
@@ -119,6 +132,8 @@ declare module 'claude-code' {
       board: Board
       /** Whether a row's details are open, by session id. */
       expanded: StateFamily<boolean>
+      /** Whether the board's settings section is open. */
+      settingsOpen: boolean
     }
   }
 }

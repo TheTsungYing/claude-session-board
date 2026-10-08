@@ -6,6 +6,8 @@ import {
   SECOND,
   actionOf,
   actionText,
+  bandOf,
+  bandText,
   buildBoard,
   endedTaskIds,
   detailText,
@@ -17,6 +19,7 @@ import {
   parseModRecord,
   parsePids,
   parseSessionEntry,
+  parseSettings,
   phaseBar,
   phaseOf,
   projectFromGitDir,
@@ -27,10 +30,12 @@ import {
   stateOf,
   statesOf,
   statusLine,
+  stuckChoices,
   transitions,
   withAgentCall,
   withAgentDone,
   withAgentId,
+  withSetting,
   withToolStart,
 } from '../hooks/core'
 import type { BoardInput } from '../hooks/core'
@@ -133,13 +138,43 @@ describe('projects', () => {
 })
 
 describe('settings and arguments', () => {
+  const DEFAULTS = readConfig({})
+
   test('config falls back to defaults', () => {
-    expect(readConfig({})).toEqual({ language: 'en', stuckMinutes: 10, toastOnDone: true })
-    expect(readConfig({ language: 'zh-TW', stuckMinutes: 0, toastOnDone: false })).toEqual({
+    expect(DEFAULTS).toEqual({ language: 'en', band: 'auto', autoOpen: false, toastOnDone: true, stuckMinutes: 10 })
+    expect(readConfig({ language: 'zh-TW', band: 'always', autoOpen: true, stuckMinutes: 0, toastOnDone: false })).toEqual({
       language: 'zh-TW',
-      stuckMinutes: 1,
+      band: 'always',
+      autoOpen: true,
       toastOnDone: false,
+      stuckMinutes: 1,
     })
+    expect(readConfig({ band: 'sometimes' }).band).toBe('auto')
+  })
+
+  test('stored settings win field by field over the defaults', () => {
+    expect(parseSettings(undefined, DEFAULTS)).toEqual(DEFAULTS)
+    expect(parseSettings({ band: 'off', stuckMinutes: 20 }, DEFAULTS)).toEqual({ ...DEFAULTS, band: 'off', stuckMinutes: 20 })
+    expect(parseSettings({ band: 'loud', autoOpen: 'yes' }, DEFAULTS)).toEqual(DEFAULTS)
+    // A language picked with /board lang before the settings section existed.
+    expect(parseSettings(undefined, DEFAULTS, 'zh-TW').language).toBe('zh-TW')
+    expect(parseSettings({ language: 'en' }, DEFAULTS, 'zh-TW').language).toBe('en')
+  })
+
+  test('a pick in the settings section changes one field', () => {
+    expect(withSetting(DEFAULTS, 'band', 'always')).toEqual({ ...DEFAULTS, band: 'always' })
+    expect(withSetting(DEFAULTS, 'language', 'zh-TW')?.language).toBe('zh-TW')
+    expect(withSetting(DEFAULTS, 'autoOpen', 'on')?.autoOpen).toBe(true)
+    expect(withSetting(DEFAULTS, 'toastOnDone', 'off')?.toastOnDone).toBe(false)
+    expect(withSetting(DEFAULTS, 'stuckMinutes', '30')?.stuckMinutes).toBe(30)
+    expect(withSetting(DEFAULTS, 'band', 'loud')).toBe(null)
+    expect(withSetting(DEFAULTS, 'autoOpen', 'true')).toBe(null)
+    expect(withSetting(DEFAULTS, 'stuckMinutes', '0')).toBe(null)
+  })
+
+  test('the stuck choices include the one in effect', () => {
+    expect(stuckChoices(10)).toEqual([5, 10, 20, 30])
+    expect(stuckChoices(15)).toEqual([5, 10, 15, 20, 30])
   })
 
   test('/board lang switches or picks', () => {
@@ -324,6 +359,39 @@ describe('the board', () => {
     expect(groups.map(g => g.project)).toEqual(['erp', 'kb'])
     expect(statusLine(rows)).toBe('🔴1 🟡2')
     expect(statusLine([])).toBe(undefined)
+  })
+
+  test('the band names the other session that needs you most', () => {
+    const rows = buildBoard(
+      input({
+        sessions: [
+          entry({ sessionId: 'self', status: 'waiting', name: 'Here' }),
+          entry({ sessionId: 'a', status: 'busy', name: 'Search' }),
+          entry({ sessionId: 'b', status: 'waiting', name: 'Offer form' }),
+        ],
+      }),
+    )
+    const band = bandOf(rows, 'auto')
+    expect(band?.lead?.title).toBe('Offer form')
+    expect(band?.waitingCount).toBe(1)
+    // This session's own wait is left out.
+    expect(band?.summary).toBe('🔴1 🟡1')
+    expect(band === null ? null : bandText(band, STRINGS.en)).toBe('waiting for your input')
+    expect(bandOf(rows, 'off')).toBe(null)
+
+    const two = rows.map(r => (r.sessionId === 'a' ? { ...r, state: 'waiting' as const } : r))
+    const both = bandOf(two, 'auto')
+    expect(both?.waitingCount).toBe(2)
+    expect(both === null ? null : bandText(both, STRINGS['zh-TW'])).toBe('2 個 session 在等你')
+  })
+
+  test('with nothing needing you the band shows only when set to always', () => {
+    const rows = buildBoard(
+      input({ sessions: [entry({ sessionId: 'a', status: 'busy', name: 'Search' })] }),
+    )
+    expect(bandOf(rows, 'auto')).toBe(null)
+    expect(bandOf(rows, 'always')).toEqual({ lead: null, waitingCount: 0, summary: '🟡1' })
+    expect(bandOf([], 'always')).toEqual({ lead: null, waitingCount: 0, summary: undefined })
   })
 
   test('a placeholder title gives way to the prompt', () => {

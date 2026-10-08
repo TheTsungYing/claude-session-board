@@ -12,6 +12,19 @@
       "default": "en",
       "options": ["en", "zh-TW"]
     },
+    "band": {
+      "type": "string",
+      "title": "Band above the prompt",
+      "description": "auto: only when another session needs you; always; off",
+      "default": "auto",
+      "options": ["auto", "always", "off"]
+    },
+    "autoOpen": {
+      "type": "boolean",
+      "title": "Open the board when a session starts",
+      "description": "Open the board in every desktop session as it starts",
+      "default": false
+    },
     "stuckMinutes": {
       "type": "number",
       "title": "Stuck after (minutes)",
