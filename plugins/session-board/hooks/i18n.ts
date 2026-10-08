@@ -36,6 +36,8 @@ export type Strings = {
   jumpHint: string
   toastWaiting: (title: string, reason: string) => string
   toastDone: (title: string) => string
+  /** The latest action and when it began. */
+  actionAt: (action: string, when: string) => string
 }
 
 export const LANGUAGE_NAMES: Record<Language, string> = { en: 'English', 'zh-TW': '繁體中文' }
@@ -71,6 +73,7 @@ const en: Strings = {
   jumpHint: 'Click a title to switch to that session',
   toastWaiting: (title, reason) => `“${title}” ${reason}`,
   toastDone: title => `“${title}” finished`,
+  actionAt: (action, when) => `${action} (${when})`,
 }
 
 const zhTW: Strings = {
@@ -104,6 +107,7 @@ const zhTW: Strings = {
   jumpHint: '點標題切換到該 session',
   toastWaiting: (title, reason) => `「${title}」${reason}`,
   toastDone: title => `「${title}」完成了`,
+  actionAt: (action, when) => `${action}（${when}）`,
 }
 
 export const STRINGS: Record<Language, Strings> = { en, 'zh-TW': zhTW }

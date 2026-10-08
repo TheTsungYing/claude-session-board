@@ -5,6 +5,7 @@ import {
   MINUTE,
   SECOND,
   actionOf,
+  actionText,
   buildBoard,
   endedTaskIds,
   detailText,
@@ -16,6 +17,7 @@ import {
   parseModRecord,
   parsePids,
   parseSessionEntry,
+  phaseBar,
   phaseOf,
   projectFromGitDir,
   projectOf,
@@ -191,6 +193,9 @@ describe('tool calls', () => {
     expect(t.recent.map(r => r.label)).toEqual(['Edit a.ts'])
     // A call that says nothing about the phase keeps it.
     expect(withToolStart(t, 'Bash', { command: 'npm install' }, T0).phase).toBe('implement')
+    // Reading after an edit does not take the turn back to exploring; a test moves it on.
+    expect(withToolStart(t, 'Read', { file_path: 'x/b.ts' }, T0).phase).toBe('implement')
+    expect(withToolStart(t, 'Bash', { command: 'npm test' }, T0).phase).toBe('verify')
   })
 
   test('agents are counted from the Agent call to their completion', () => {
@@ -375,5 +380,61 @@ describe('the board', () => {
       }),
     )
     expect(asking === undefined ? '' : detailText(asking, STRINGS['zh-TW'])).toBe('等你授權：Bash · 0 分')
+  })
+})
+
+describe('progress', () => {
+  const working = (over: Partial<TurnRecord> = {}): TurnRecord =>
+    turn({
+      toolCount: 2,
+      phase: 'implement',
+      lastActivityAt: T0 + 3 * MINUTE,
+      recent: [
+        { at: T0 + MINUTE, label: 'Read core.ts' },
+        { at: T0 + 3 * MINUTE, label: 'Edit core.ts' },
+      ],
+      ...over,
+    })
+  const rowAt = (now: number, over: Partial<TurnRecord> = {}) =>
+    buildBoard(
+      input({
+        sessions: [entry({ status: 'busy' })],
+        records: [record({ heartbeatAt: now, turn: working(over) })],
+        now,
+      }),
+    )[0]
+
+  test('the bar lights one step per phase reached', () => {
+    const row = rowAt(T0 + 3 * MINUTE)
+    expect(row === undefined ? null : phaseBar(row)).toEqual({ filled: '■■', empty: '□□' })
+    const verifying = rowAt(T0 + 3 * MINUTE, { phase: 'verify' })
+    expect(verifying === undefined ? null : phaseBar(verifying)).toEqual({ filled: '■■■', empty: '□' })
+    // No phase yet: no bar, and the detail line says it runs.
+    const starting = rowAt(T0 + 3 * MINUTE, { phase: null })
+    expect(starting === undefined ? 'x' : phaseBar(starting)).toBe(null)
+  })
+
+  test('the latest action shows with when it began', () => {
+    const now = rowAt(T0 + 3 * MINUTE + 20 * SECOND)
+    expect(now === undefined ? '' : actionText(now, STRINGS.en)).toBe('Edit core.ts (just now)')
+    const later = rowAt(T0 + 5 * MINUTE, { lastActivityAt: T0 + 5 * MINUTE })
+    expect(later === undefined ? '' : actionText(later, STRINGS['zh-TW'])).toBe('Edit core.ts（2 分前）')
+    // Stuck already says for how long.
+    const stuck = rowAt(T0 + 20 * MINUTE)
+    expect(stuck?.state).toBe('stuck')
+    expect(stuck === undefined ? '' : actionText(stuck, STRINGS.en)).toBe('Edit core.ts')
+  })
+
+  test('a finished row shows neither', () => {
+    const [done] = buildBoard(
+      input({
+        sessions: [entry()],
+        records: [record({ heartbeatAt: T0 + 5 * MINUTE, turn: working({ endedAt: T0 + 4 * MINUTE }) })],
+        now: T0 + 5 * MINUTE,
+      }),
+    )
+    expect(done?.state).toBe('done')
+    expect(done === undefined ? 'x' : phaseBar(done)).toBe(null)
+    expect(done === undefined ? 'x' : actionText(done, STRINGS.en)).toBe(null)
   })
 })

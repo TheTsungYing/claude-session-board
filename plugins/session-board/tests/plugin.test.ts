@@ -155,3 +155,17 @@ test('/board opens the pane and /board lang switches the language', async ($, on
   expect((await $.command.run(board('lang zh-TW'))).text).toBe('語言：繁體中文')
   expect((await $.command.run(board('nope'))).text).toBe('/board 開啟看板 · /board lang en|zh-TW 切換語言')
 })
+
+test('a working row draws its phase bar', async ($, on) => {
+  const { clock, session } = world(on)
+  session(1, { sessionId: 'self', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0 })
+  on('tool.call', async () => ({ result: 'ok' }) as never)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Add the invoice export' })
+  await $.tool.call({ tool: 'Edit', file_path: 'D:/Code/erp/a.ts', old_string: 'a', new_string: 'b' } as never)
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ key: 'bar-self' })).not.toBe(undefined)
+  await ui.unmount()
+})

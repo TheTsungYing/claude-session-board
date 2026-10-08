@@ -9,6 +9,7 @@ import {
   PID_CHECK_MS,
   POLL_MS,
   ICONS,
+  actionText,
   buildBoard,
   detailText,
   endedTaskIds,
@@ -22,6 +23,7 @@ import {
   parseModRecord,
   parsePids,
   parseSessionEntry,
+  phaseBar,
   projectFromGitDir,
   projectOf,
   readConfig,
@@ -478,6 +480,9 @@ export const register: Register = (on, options) => {
 
     const drawRow = (row: BoardRow) => {
       const open = isOpen.get(row.sessionId) === true
+      const bar = phaseBar(row)
+      const action = actionText(row, s)
+      const tone = row.state === 'waiting' ? 'error' : row.state === 'stuck' ? 'warning' : undefined
       const hasDetails = row.recent.length > 0 || row.agents.length > 0
       const canJump = !row.isSelf && !row.isTerminal && row.hostSessionId !== null
       const tags = [row.branch, row.isSelf ? s.here : null, row.isTerminal ? s.terminal : null].filter(
@@ -504,11 +509,22 @@ export const register: Register = (on, options) => {
             )}
             {tags.length > 0 ? <Text dimColor>{tags.join(' · ')}</Text> : null}
           </Box>
-          <Box paddingLeft={3}>
-            <Text dimColor={row.state !== 'waiting' && row.state !== 'stuck'} color={row.state === 'waiting' ? 'error' : row.state === 'stuck' ? 'warning' : undefined}>
+          <Box paddingLeft={3} flexDirection="row" gap={1}>
+            {bar !== null ? (
+              <Box key={`bar-${row.sessionId}`} flexDirection="row">
+                <Text color={tone}>{bar.filled}</Text>
+                <Text dimColor>{bar.empty}</Text>
+              </Box>
+            ) : null}
+            <Text dimColor={tone === undefined} color={tone}>
               {detailText(row, s)}
             </Text>
           </Box>
+          {action !== null ? (
+            <Box paddingLeft={3}>
+              <Text dimColor>{action}</Text>
+            </Box>
+          ) : null}
           {open ? (
             <Box flexDirection="column" paddingLeft={3}>
               {row.agents.length > 0 ? <Text dimColor bold>{s.agentsHeading}</Text> : null}

@@ -100,6 +100,9 @@ export type BoardRow = {
   hasMod: boolean
   recent: string[]
   agents: { description: string; isDone: boolean }[]
+  /** Running or stuck: the latest main-loop action, and whole minutes since it began. */
+  action: string | null
+  actionMin: number | null
 }
 
 export type Board = {

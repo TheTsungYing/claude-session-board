@@ -213,6 +213,13 @@ const SHELL_TOOLS = new Set(['Bash', 'PowerShell'])
 const field = (input: unknown, name: string): string | null =>
   input !== null && typeof input === 'object' ? str((input as Record<string, unknown>)[name]) : null
 
+/** The phases in order: the bar lights one step per phase reached. */
+export const PHASES: readonly Phase[] = ['explore', 'implement', 'verify', 'wrapup']
+
+/** The further on of two phases: a turn's phase only moves forward, so reading after an edit stays implementing. */
+export const laterPhase = (a: Phase | null, b: Phase | null): Phase | null =>
+  a === null ? b : b === null ? a : PHASES.indexOf(b) > PHASES.indexOf(a) ? b : a
+
 /** The phase a tool call points to, or null when it says nothing new. */
 export const phaseOf = (tool: string, input: unknown): Phase | null => {
   if (IMPLEMENT_TOOLS.has(tool)) return 'implement'
@@ -263,7 +270,7 @@ export const withToolStart = (turn: TurnRecord, tool: string, input: unknown, no
   ...turn,
   toolCount: turn.toolCount + 1,
   lastActivityAt: now,
-  phase: phaseOf(tool, input) ?? turn.phase,
+  phase: laterPhase(turn.phase, phaseOf(tool, input)),
   recent: [...turn.recent, { at: now, label: actionOf(tool, input) }].slice(-MAX_RECENT),
   agents:
     tool === 'Agent'
@@ -402,6 +409,7 @@ const toRow = (
     sinceMin = minutes(now - turn.endedAt)
   }
   if (state === 'offline' && record !== null) sinceMin = minutes(now - record.heartbeatAt)
+  const latest = state === 'running' || state === 'stuck' ? (turn?.recent.at(-1) ?? null) : null
 
   return {
     sessionId: record?.sessionId ?? entry?.sessionId ?? '',
@@ -424,6 +432,8 @@ const toRow = (
     hasMod: record !== null,
     recent: turn?.recent.map(r => r.label).reverse() ?? [],
     agents: turn?.agents.map((a: AgentRecord) => ({ description: a.description, isDone: a.isDone })) ?? [],
+    action: latest?.label ?? null,
+    actionMin: latest === null ? null : minutes(now - latest.at),
   }
 }
 
@@ -575,3 +585,20 @@ export const endedTaskIds = (text: string): string[] =>
     const id = /<task-id>\s*([^<\s]+)\s*<\/task-id>/i.exec(block[0])?.[1]
     return id === undefined ? [] : [id]
   })
+
+/** A row's phase bar, its two parts apart so the lit one can take a color. */
+export type PhaseBar = { filled: string; empty: string }
+
+/** The bar before a working row's detail line; null for a row not working or with no phase yet. */
+export const phaseBar = (row: BoardRow): PhaseBar | null => {
+  if (row.phase === null || (row.state !== 'running' && row.state !== 'stuck' && row.state !== 'waiting')) return null
+  const n = PHASES.indexOf(row.phase) + 1
+  return { filled: '■'.repeat(n), empty: '□'.repeat(PHASES.length - n) }
+}
+
+/** What a working row is doing: its latest action and when it began; a stuck row says how long already. */
+export const actionText = (row: BoardRow, s: Strings): string | null => {
+  if (row.action === null) return null
+  if (row.state === 'stuck' || row.actionMin === null) return row.action
+  return s.actionAt(row.action, row.actionMin === 0 ? s.justNow : s.ago(s.minutes(row.actionMin)))
+}
