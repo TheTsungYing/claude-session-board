@@ -3,10 +3,14 @@ export type Language = 'en' | 'zh-TW'
 /** The band above the prompt: only when another session needs you, always, or never. */
 export type BandMode = 'auto' | 'always' | 'off'
 
+/** How much the band says: who needs you; that and the counts; a few rows with their progress. */
+export type BandDetail = 'compact' | 'standard' | 'detailed'
+
 /** What the board's settings section changes, shared by every session through `$.store`. */
 export type Settings = {
   language: Language
   band: BandMode
+  bandDetail: BandDetail
   /** Open the board when a desktop session starts. */
   autoOpen: boolean
   toastOnDone: boolean
@@ -121,6 +125,8 @@ export type BoardRow = {
 export type Board = {
   rows: BoardRow[]
   settings: Settings
+  /** Each project's color, as assigned once and kept in `$.store`. */
+  colors: Record<string, string>
   /** False when Claude Code's sessions files could not be read: only sessions with this mod show. */
   hasSessionsFile: boolean
 }
@@ -130,8 +136,8 @@ declare module 'claude-code' {
     'session-board': {
       /** The merged view of every session, written by the poll. */
       board: Board
-      /** Whether a row's details are open, by session id. */
-      expanded: StateFamily<boolean>
+      /** Whether the finished sessions are listed. */
+      doneOpen: boolean
       /** Whether the board's settings section is open. */
       settingsOpen: boolean
     }

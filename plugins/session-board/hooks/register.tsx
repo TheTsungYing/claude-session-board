@@ -1,42 +1,60 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { Register, RenderElement } from 'claude-code'
 
 import type { Board, BoardRow, ModRecord, SessionEntry, Settings, TurnRecord } from '../types'
+import type { Strings } from './i18n'
 import {
+  BAND_DETAILS,
   BAND_MODES,
   DISMISSED_FILE,
   HEARTBEAT_MS,
   MINUTE,
+  PHASES,
+  PHASE_BAR_HEIGHT,
+  PHASE_BAR_WIDTH,
   PID_CHECK_MS,
   POLL_MS,
-  ICONS,
   LANGUAGES,
   actionText,
   bandOf,
-  bandText,
+  bandRows,
   buildBoard,
-  detailText,
+  assignColors,
+  colorsOf,
+  countsText,
   endedTaskIds,
-  groupRows,
+  fit,
+  fitParts,
+  hoverText,
   joinPath,
   lineDelta,
+  metaText,
   newRecord,
+  PROJECT_COLORS,
   parseBoardArgs,
+  parseColorIndex,
   parseDismissed,
   parseModRecord,
   parsePids,
   parseSessionEntry,
   parseSettings,
   phaseBar,
+  phaseBarSvg,
+  progressOf,
   projectFromGitDir,
   projectOf,
   readConfig,
+  restText,
+  sectionsOf,
+  sharedProjects,
   startTurn,
   staleFiles,
   statesOf,
   statusLine,
   stuckChoices,
+  textWidth,
   transitions,
+  urgentText,
   waitingText,
   withAgentCall,
   withAgentDone,
@@ -47,11 +65,10 @@ import {
 } from './core'
 import { LANGUAGE_NAMES, STRINGS } from './i18n'
 
-const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), hasSessionsFile: true }
+const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), colors: {}, hasSessionsFile: true }
 
 const board = atom({ plugin: 'session-board', key: 'board' } as const, EMPTY_BOARD)
-// One member per session id: whether its details are open.
-const expanded = { plugin: 'session-board', key: 'expanded' } as const
+const doneOpen = atom({ plugin: 'session-board', key: 'doneOpen' } as const, false)
 const settingsOpen = atom({ plugin: 'session-board', key: 'settingsOpen' } as const, false)
 
 /** The pane's id, and the command that opens it. */
@@ -61,9 +78,17 @@ const COMMAND = 'board'
 /** `$.store` keys: the settings section's picks, and a language picked with `/board lang` before it existed. */
 const STORE_SETTINGS = 'settings'
 const STORE_LANGUAGE = 'language'
+/** `$.store` key: the color each project was given. */
+const STORE_COLORS = 'projectColors'
 
-/** Actions and agents the details list. */
-const DETAIL_ROWS = 6
+/** Cells a Button's label leaves beside it, at least: its frame and padding. */
+const BUTTON_CELLS = 8
+
+/** A row the band and the board can switch to: another desktop session. */
+const canJump = (row: BoardRow): boolean => !row.isSelf && !row.isTerminal && row.hostSessionId !== null
+
+/** The phase a row is in, or plain running before its first classified call. */
+const phaseName = (row: BoardRow, s: Strings): string => (row.phase === null ? s.running : s.steps[row.phase])
 
 /** Starts work nobody waits for; a failure (the module unloaded meanwhile) is dropped. */
 const quietly = (work: Promise<unknown> | undefined): void => {
@@ -90,6 +115,8 @@ export const register: Register = (on, options) => {
 
   // A board written before settings existed (an older copy, or state kept over a reload) has none.
   const settingsOf = (view: Board): Settings => (view as Partial<Board>).settings ?? settings
+  const colorOf = (view: Board, project: string): string =>
+    (view as Partial<Board>).colors?.[project] ?? PROJECT_COLORS[0] ?? '#378ADD'
 
   const change = (fn: (r: ModRecord) => ModRecord) => {
     if (record !== null) {
@@ -285,7 +312,16 @@ export const register: Register = (on, options) => {
         }
         before = statesOf(rows)
 
-        const view: Board = { rows, settings, hasSessionsFile: sessions !== null }
+        // A project seen for the first time gets a color, kept for every session from then on.
+        const projects = [...new Set(rows.map(r => r.project))]
+        let colorIndex = parseColorIndex(await $.store.get(STORE_COLORS))
+        const assigned = assignColors(colorIndex, projects)
+        if (assigned !== null) {
+          colorIndex = assigned
+          await $.store.set(STORE_COLORS, assigned)
+        }
+
+        const view: Board = { rows, settings, colors: colorsOf(colorIndex, projects), hasSessionsFile: sessions !== null }
         const json = JSON.stringify(view)
         if (json !== shownBoard) {
           shownBoard = json
@@ -489,8 +525,8 @@ export const register: Register = (on, options) => {
     return ran
   })
 
-  // The band above the prompt: the other session that needs you, folded
-  // above whatever another plugin draws there.
+  // The band above the prompt: the other sessions that need you, as much as
+  // the settings ask for, folded above whatever another plugin draws there.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const view = await read($, board)
@@ -499,37 +535,104 @@ export const register: Register = (on, options) => {
     if (band === null) return next(e)
 
     const below = await next(e)
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button } = elements
+    const Svg = 'Svg' in elements ? elements.Svg : null
     const s = STRINGS[st.language]
-    const lead = band.waitingCount > 1 ? null : band.lead
-    const text = bandText(band, s)
-    const tone = band.waitingCount > 0 ? 'error' : band.lead?.state === 'stuck' ? 'warning' : undefined
-    const canJump = lead !== null && !lead.isTerminal && lead.hostSessionId !== null
-    const isDoneLead = band.waitingCount === 0 && band.lead?.state === 'done'
+    const cols = Math.max(24, e.props.bodyColumns - 2)
+    const counts = countsText(band, s)
+
+    const bar = (row: BoardRow) => {
+      const svg = phaseBarSvg(row)
+      const steps = phaseBar(row)
+      if (svg !== null && Svg !== null) {
+        return (
+          <Box key={`bar-${row.sessionId}`} flexShrink={0}>
+            <Svg source={svg} alt={phaseName(row, s)} width={PHASE_BAR_WIDTH} height={PHASE_BAR_HEIGHT} />
+          </Box>
+        )
+      }
+      if (steps === null) return null
+      return (
+        <Box key={`bar-${row.sessionId}`} flexDirection="row">
+          <Text color={row.state === 'stuck' ? 'warning' : row.state === 'waiting' ? 'error' : undefined}>{steps.filled}</Text>
+          <Text dimColor>{steps.empty}</Text>
+        </Box>
+      )
+    }
+
+    const openBoard = (
+      <Button
+        key="band-board"
+        plain
+        dimColor
+        label={s.openBoard}
+        onPress={() => quietly($.ui.open({ id: PANE, title: s.paneTitle }))}
+      />
+    )
+
+    // One session in one line: title, project, then why it needs you or how far it got.
+    const line = (row: BoardRow, room: number) => {
+      const isUrgent = row.state === 'waiting' || row.state === 'stuck'
+      const go = isUrgent && canJump(row)
+      const progress = isUrgent ? null : progressOf(row, s, Svg !== null)
+      const tail = isUrgent ? urgentText(row, s) : (progress?.text ?? '')
+      const [title, sep, project, sep2, rest] = fitParts(
+        [row.title, ' · ', row.project, isUrgent ? ' · ' : ' ', tail],
+        room - (go ? BUTTON_CELLS : 0) - (progress?.barCells ?? 0),
+        2,
+      )
+      return (
+        <Box key={`band-row-${row.sessionId}`} flexDirection="row" alignItems="center">
+          <Text>{title}</Text>
+          <Text dimColor>{sep}</Text>
+          <Text color={colorOf(view, row.project)}>{project}</Text>
+          <Text>{sep2}</Text>
+          {progress !== null ? bar(row) : null}
+          <Text color={row.state === 'waiting' ? 'error' : row.state === 'stuck' ? 'warning' : undefined} dimColor={!isUrgent}>
+            {rest}
+          </Text>
+          {go ? <Text> </Text> : null}
+          {go ? <Button key={`band-go-${row.sessionId}`} label={s.go} onPress={() => quietly(jumpTo?.(row))} /> : null}
+        </Box>
+      )
+    }
+
+    let body
+    if (st.bandDetail === 'detailed') {
+      const { rows, more } = bandRows(band)
+      const rest = restText(band, more, s)
+      body = (
+        <Box key="band" flexDirection="column">
+          {rows.map(row => line(row, cols))}
+          <Box key="band-tail" flexDirection="row" gap={1}>
+            {rows.length === 0 ? <Text dimColor>{s.bandIdle}</Text> : null}
+            {rest !== null ? <Text dimColor>{rest}</Text> : null}
+            {openBoard}
+          </Box>
+        </Box>
+      )
+    } else {
+      const lead = band.urgent.length === 1 ? band.urgent[0] : undefined
+      const showCounts = st.bandDetail === 'standard' || band.urgent.length === 0
+      const countLabel = showCounts ? (counts ?? s.bandIdle) : null
+      const room = cols - (countLabel === null ? 0 : textWidth(countLabel) + 2) - BUTTON_CELLS
+      body = (
+        <Box key="band" flexDirection="row" gap={1} alignItems="center">
+          {lead !== undefined ? (
+            line(lead, room)
+          ) : band.urgent.length > 1 ? (
+            <Text color="error">{s.needYouMany(band.urgent.length)}</Text>
+          ) : null}
+          {countLabel !== null ? <Text dimColor>{countLabel}</Text> : null}
+          {lead === undefined || showCounts ? openBoard : null}
+        </Box>
+      )
+    }
 
     return (
       <Box key="session-board" flexDirection="column">
-        <Box key="band" flexDirection="row" gap={1}>
-          {band.lead !== null ? <Text>{ICONS[band.lead.state]}</Text> : null}
-          {lead !== null && canJump ? (
-            <Button key="band-jump" plain label={lead.title} onPress={() => quietly(jumpTo?.(lead))} />
-          ) : lead !== null ? (
-            <Text>{lead.title}</Text>
-          ) : null}
-          {text !== null ? <Text color={tone}>{text}</Text> : null}
-          {band.lead === null ? <Text dimColor>{band.summary ?? s.bandIdle}</Text> : null}
-          {band.lead !== null && band.summary !== undefined ? <Text dimColor>· {band.summary}</Text> : null}
-          {isDoneLead ? (
-            <Button key="band-dismiss" plain dimColor label={s.dismiss} onPress={() => quietly(dismiss?.())} />
-          ) : null}
-          <Button
-            key="band-board"
-            plain
-            dimColor
-            label={s.openBoard}
-            onPress={() => quietly($.ui.open({ id: PANE, title: s.paneTitle }))}
-          />
-        </Box>
+        {body}
         {below}
       </Box>
     )
@@ -538,82 +641,157 @@ export const register: Register = (on, options) => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button } = elements
-    // Mobile draws no Select: no settings there.
+    // Mobile draws no Select: no settings there. Only remote surfaces draw Svg.
     const Select = 'Select' in elements ? elements.Select : null
+    const Svg = 'Svg' in elements ? elements.Svg : null
+    const isDesktop = e.surface === 'desktop'
+    const cols = Math.max(24, e.props.bodyColumns - 2)
     const view = await read($, board)
     const st = settingsOf(view)
     const s = STRINGS[st.language]
-    const { waiting, groups } = groupRows(view.rows)
-    const isOpen = new Map<string, boolean>()
-    for (const row of view.rows) isOpen.set(row.sessionId, (await read($, { ...expanded, id: row.sessionId })) === true)
+    const { urgent, working, done: finished } = sectionsOf(view.rows)
+    // This session finished is the one on screen: listing it says nothing.
+    const done = finished.filter(r => !r.isSelf)
+    const shared = sharedProjects(view.rows)
+    const isDoneOpen = await read($, doneOpen)
     const isSettingsOpen = await read($, settingsOpen)
 
-    const drawRow = (row: BoardRow) => {
-      const open = isOpen.get(row.sessionId) === true
-      const bar = phaseBar(row)
-      const action = actionText(row, s)
-      const tone = row.state === 'waiting' ? 'error' : row.state === 'stuck' ? 'warning' : undefined
-      const hasDetails = row.recent.length > 0 || row.agents.length > 0
-      const canJump = !row.isSelf && !row.isTerminal && row.hostSessionId !== null
-      const tags = [row.branch, row.isSelf ? s.here : null, row.isTerminal ? s.terminal : null].filter(
-        (t): t is string => t !== null,
-      )
-
+    const bar = (row: BoardRow) => {
+      const svg = phaseBarSvg(row)
+      const steps = phaseBar(row)
+      if (svg !== null && Svg !== null) {
+        return (
+          <Box key={`bar-${row.sessionId}`} flexShrink={0}>
+            <Svg source={svg} alt={phaseName(row, s)} width={PHASE_BAR_WIDTH} height={PHASE_BAR_HEIGHT} />
+          </Box>
+        )
+      }
+      if (steps === null) return null
       return (
-        <Box key={`row-${row.sessionId}`} flexDirection="column">
-          <Box flexDirection="row" gap={1}>
-            <Text>{ICONS[row.state]}</Text>
-            {hasDetails ? (
-              <Button
-                key={`toggle-${row.sessionId}`}
-                plain
-                dimColor
-                label={open ? '▾' : '▸'}
-                onPress={() => quietly(update($, { ...expanded, id: row.sessionId }, v => v !== true))}
-              />
-            ) : null}
-            {canJump ? (
-              <Button key={`jump-${row.sessionId}`} plain label={row.title} onPress={() => quietly(jumpTo?.(row))} />
-            ) : (
-              <Text bold={row.isSelf}>{row.title}</Text>
-            )}
-            {tags.length > 0 ? <Text dimColor>{tags.join(' · ')}</Text> : null}
-          </Box>
-          <Box paddingLeft={3} flexDirection="row" gap={1}>
-            {bar !== null ? (
-              <Box key={`bar-${row.sessionId}`} flexDirection="row">
-                <Text color={tone}>{bar.filled}</Text>
-                <Text dimColor>{bar.empty}</Text>
-              </Box>
-            ) : null}
-            <Text dimColor={tone === undefined} color={tone}>
-              {detailText(row, s)}
-            </Text>
-          </Box>
-          {action !== null ? (
-            <Box paddingLeft={3}>
-              <Text dimColor>{action}</Text>
-            </Box>
-          ) : null}
-          {open ? (
-            <Box flexDirection="column" paddingLeft={3}>
-              {row.agents.length > 0 ? <Text dimColor bold>{s.agentsHeading}</Text> : null}
-              {row.agents.slice(-DETAIL_ROWS).map(a => (
-                <Text dimColor>
-                  {a.isDone ? '✓' : '·'} {a.description}
-                </Text>
-              ))}
-              {row.recent.length > 0 ? <Text dimColor bold>{s.recent}</Text> : null}
-              {row.recent.slice(0, DETAIL_ROWS).map(label => (
-                <Text dimColor>· {label}</Text>
-              ))}
-            </Box>
-          ) : null}
+        <Box key={`bar-${row.sessionId}`} flexDirection="row">
+          <Text color={row.state === 'stuck' ? 'warning' : row.state === 'waiting' ? 'error' : undefined}>{steps.filled}</Text>
+          <Text dimColor>{steps.empty}</Text>
         </Box>
       )
     }
 
-    const hasDone = view.rows.some(r => r.state === 'done')
+    const jump = (row: BoardRow) => () => quietly(jumpTo?.(row))
+    // The title, cut to `room`. On desktop it is text, lined up with the lines
+    // under it, and Go shows at the right while the pointer is on the row; a
+    // Button's inset would push it off. Elsewhere pressing the title switches.
+    const title = (row: BoardRow, room: number, dim = false) =>
+      isDesktop || !canJump(row) ? (
+        <Text bold={!dim} dimColor={dim}>
+          {fit(row.title, room)}
+        </Text>
+      ) : (
+        <Button key={`jump-${row.sessionId}`} plain dimColor={dim} label={fit(row.title, room)} onPress={jump(row)} />
+      )
+    const goOnHover = (row: BoardRow) =>
+      isDesktop && canJump(row) ? (
+        <Box display="none" hover={{ display: 'flex' }}>
+          <Button key={`jump-${row.sessionId}`} plain label={s.go} onPress={jump(row)} />
+        </Box>
+      ) : null
+    // Cells the hover's Go takes beside a title.
+    const goCells = (row: BoardRow) => (isDesktop && canJump(row) ? BUTTON_CELLS : 0)
+    // Branch when the project shows more than once, and where the row is.
+    const tagsOf = (row: BoardRow) =>
+      [shared.has(row.project) ? row.branch : null, row.isSelf ? s.here : null, row.isTerminal ? s.terminal : null]
+        .filter((t): t is string => t !== null)
+        .map(t => ` · ${t}`)
+        .join('')
+
+    // Shown while the pointer is on the row (desktop): the steps, then branch and lines changed.
+    const hover = (row: BoardRow) => {
+      if (!isDesktop) return null
+      const text = hoverText(row, s)
+      const showSteps = row.phase !== null && row.state !== 'done'
+      if (text === null && !showSteps) return null
+      const stepsWidth = showSteps ? textWidth(PHASES.map(p => s.steps[p]).join(' › ')) : 0
+      return (
+        <Box display="none" hover={{ display: 'flex' }} flexDirection="row">
+          {showSteps
+            ? PHASES.map((p, i) => (
+                <Text key={`step-${p}`} dimColor={p !== row.phase}>
+                  {i > 0 ? ` › ${s.steps[p]}` : s.steps[p]}
+                </Text>
+              ))
+            : null}
+          {text !== null ? <Text dimColor>{fit(showSteps ? ` · ${text}` : text, cols - stepsWidth)}</Text> : null}
+        </Box>
+      )
+    }
+
+    const urgentRow = (row: BoardRow) => {
+      const go = canJump(row)
+      const [project, tags, sep, reason] = fitParts([row.project, tagsOf(row), ' · ', urgentText(row, s)], cols, 0)
+      return (
+        <Box key={`card-${row.sessionId}`} flexDirection="column">
+          <Box flexDirection="row" alignItems="center">
+            {title(row, cols - (go ? BUTTON_CELLS : 0))}
+            <Box flexGrow={1} />
+            {go ? <Button key={`go-${row.sessionId}`} label={s.go} onPress={jump(row)} /> : null}
+          </Box>
+          <Box flexDirection="row">
+            <Text color={colorOf(view, row.project)}>{project}</Text>
+            <Text dimColor>{tags + sep}</Text>
+            <Text color="error">{reason}</Text>
+          </Box>
+          {hover(row)}
+        </Box>
+      )
+    }
+
+    const workingRow = (row: BoardRow) => {
+      const meta = metaText(row, s)
+      const tone = row.state === 'stuck' ? 'warning' : undefined
+      const progress = progressOf(row, s, Svg !== null)
+      const [project, tags, sep] = fitParts(
+        [row.project, tagsOf(row), ' · '],
+        cols - progress.barCells - textWidth(progress.text),
+        0,
+      )
+      const action = actionText(row, s)
+      return (
+        <Box key={`card-${row.sessionId}`} flexDirection="column">
+          <Box flexDirection="row" alignItems="center">
+            {title(row, cols - textWidth(meta) - 2 - goCells(row))}
+            <Box flexGrow={1} />
+            {goOnHover(row)}
+            <Text dimColor={tone === undefined} color={tone}>
+              {meta}
+            </Text>
+          </Box>
+          <Box flexDirection="row" alignItems="center">
+            <Text color={colorOf(view, row.project)}>{project}</Text>
+            <Text dimColor>{tags + sep}</Text>
+            {bar(row)}
+            <Text dimColor>{progress.text}</Text>
+          </Box>
+          {action !== null ? <Text dimColor>{fit(action, cols)}</Text> : null}
+          {hover(row)}
+        </Box>
+      )
+    }
+
+    // As a working row, quieter: the title and when it finished, then the project.
+    const doneRow = (row: BoardRow) => {
+      const meta = metaText(row, s)
+      return (
+        <Box key={`done-${row.sessionId}`} flexDirection="column">
+          <Box flexDirection="row" alignItems="center">
+            {title(row, cols - textWidth(meta) - 2 - goCells(row), true)}
+            <Box flexGrow={1} />
+            {goOnHover(row)}
+            <Text dimColor>{meta}</Text>
+          </Box>
+          <Text dimColor>{fit(row.project + tagsOf(row), cols)}</Text>
+          {hover(row)}
+        </Box>
+      )
+    }
+
     const onOff = [
       { value: 'on', label: s.on },
       { value: 'off', label: s.off },
@@ -624,25 +802,36 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" gap={1}>
         {view.hasSessionsFile ? null : <Text color="warning">{s.fallback}</Text>}
         {view.rows.length === 0 ? <Text dimColor>{s.empty}</Text> : null}
-        {waiting.length > 0 ? (
-          <Box key="waiting" flexDirection="column">
-            <Text bold color="error">
-              {s.waitingSection}
-            </Text>
-            {waiting.map(drawRow)}
+        {urgent.length > 0 ? (
+          <Box key="urgent" flexDirection="column" gap={1}>
+            <Text color="error">{s.needsYou}</Text>
+            {urgent.map(urgentRow)}
           </Box>
         ) : null}
-        {groups.map(group => (
-          <Box key={`group-${group.project}`} flexDirection="column">
-            <Text bold dimColor>
-              {group.project}
-            </Text>
-            {group.rows.map(drawRow)}
+        {working.length > 0 ? (
+          <Box key="working" flexDirection="column" gap={1}>
+            <Text dimColor>{s.inProgress}</Text>
+            {working.map(workingRow)}
           </Box>
-        ))}
-        <Box key="footer" flexDirection="row" gap={2}>
-          {hasDone ? <Button key="dismiss" plain dimColor label={s.dismiss} onPress={() => quietly(dismiss?.())} /> : null}
-          {Select !== null ? (
+        ) : null}
+        {done.length > 0 ? (
+          <Box key="done" flexDirection="column" gap={1}>
+            <Box flexDirection="row">
+              <Button
+                key="done-toggle"
+                plain
+                dimColor
+                label={`${s.finished(done.length)} ${isDoneOpen ? '▾' : '▸'}`}
+                onPress={() => quietly(update($, doneOpen, v => !v))}
+              />
+              <Box flexGrow={1} />
+              <Button key="dismiss" plain dimColor label={s.clearDone} onPress={() => quietly(dismiss?.())} />
+            </Box>
+            {isDoneOpen ? done.map(doneRow) : null}
+          </Box>
+        ) : null}
+        {Select !== null ? (
+          <Box key="footer" flexDirection="row">
             <Button
               key="settings"
               plain
@@ -650,8 +839,8 @@ export const register: Register = (on, options) => {
               label={`⚙ ${s.settings} ${isSettingsOpen ? '▾' : '▸'}`}
               onPress={() => quietly(update($, settingsOpen, v => !v))}
             />
-          ) : null}
-        </Box>
+          </Box>
+        ) : null}
         {isSettingsOpen && Select !== null ? (
           <Box key="settings-list" flexDirection="column" gap={1}>
             <Select
@@ -667,6 +856,13 @@ export const register: Register = (on, options) => {
               value={st.band}
               options={BAND_MODES.map(m => ({ value: m, label: s.bandModes[m] }))}
               onSelect={pick('band')}
+            />
+            <Select
+              key="set-band-detail"
+              label={s.settingBandDetail}
+              value={st.bandDetail}
+              options={BAND_DETAILS.map(d => ({ value: d, label: s.bandDetails[d] }))}
+              onSelect={pick('bandDetail')}
             />
             <Select
               key="set-auto-open"

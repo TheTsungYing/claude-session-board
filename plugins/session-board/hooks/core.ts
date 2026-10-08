@@ -1,5 +1,6 @@
 import type {
   AgentRecord,
+  BandDetail,
   BandMode,
   BoardRow,
   Language,
@@ -58,6 +59,11 @@ export const BAND_MODES: readonly BandMode[] = ['auto', 'always', 'off']
 const parseBandMode = (value: unknown): BandMode | null =>
   BAND_MODES.find(m => m === value) ?? null
 
+export const BAND_DETAILS: readonly BandDetail[] = ['compact', 'standard', 'detailed']
+
+const parseBandDetail = (value: unknown): BandDetail | null =>
+  BAND_DETAILS.find(d => d === value) ?? null
+
 /** The stuck thresholds the settings section offers, in minutes. */
 export const STUCK_CHOICES: readonly number[] = [5, 10, 20, 30]
 
@@ -67,6 +73,7 @@ const bool = (value: unknown, fallback: boolean): boolean => (typeof value === '
 export const readConfig = (options: Readonly<Record<string, unknown>>): Settings => ({
   language: parseLanguage(options.language) ?? 'en',
   band: parseBandMode(options.band) ?? 'auto',
+  bandDetail: parseBandDetail(options.bandDetail) ?? 'compact',
   autoOpen: bool(options.autoOpen, false),
   toastOnDone: bool(options.toastOnDone, true),
   stuckMinutes: clamp(options.stuckMinutes, 10, 1, 24 * 60),
@@ -82,6 +89,7 @@ export const parseSettings = (stored: unknown, defaults: Settings, legacyLanguag
   return {
     language: parseLanguage(o.language) ?? parseLanguage(legacyLanguage) ?? defaults.language,
     band: parseBandMode(o.band) ?? defaults.band,
+    bandDetail: parseBandDetail(o.bandDetail) ?? defaults.bandDetail,
     autoOpen: bool(o.autoOpen, defaults.autoOpen),
     toastOnDone: bool(o.toastOnDone, defaults.toastOnDone),
     stuckMinutes: clamp(o.stuckMinutes, defaults.stuckMinutes, 1, 24 * 60),
@@ -98,6 +106,10 @@ export const withSetting = (settings: Settings, field: keyof Settings, value: st
     case 'band': {
       const band = parseBandMode(value)
       return band === null ? null : { ...settings, band }
+    }
+    case 'bandDetail': {
+      const bandDetail = parseBandDetail(value)
+      return bandDetail === null ? null : { ...settings, bandDetail }
     }
     case 'autoOpen':
     case 'toastOnDone':
@@ -527,18 +539,87 @@ export const buildBoard = (input: BoardInput): BoardRow[] => {
   )
 }
 
-/** The rows by project, waiting rows apart, in the order the pane draws them. */
-export const groupRows = (rows: readonly BoardRow[]): { waiting: BoardRow[]; groups: { project: string; rows: BoardRow[] }[] } => {
-  const waiting = rows.filter(r => r.state === 'waiting')
-  const groups: { project: string; rows: BoardRow[] }[] = []
+const byProject = (a: BoardRow, b: BoardRow): number =>
+  a.project.localeCompare(b.project) || a.title.localeCompare(b.title)
+
+/**
+ * The pane's three sections: who waits for you, what is working (stuck and
+ * offline included), what finished. A project's sessions sit together; the
+ * finished ones latest first.
+ */
+export type Sections = { urgent: BoardRow[]; working: BoardRow[]; done: BoardRow[] }
+
+export const sectionsOf = (rows: readonly BoardRow[]): Sections => ({
+  urgent: rows.filter(r => r.state === 'waiting').sort(byProject),
+  working: rows.filter(r => r.state === 'running' || r.state === 'stuck' || r.state === 'offline').sort(byProject),
+  done: rows.filter(r => r.state === 'done').sort((a, b) => (a.sinceMin ?? 0) - (b.sinceMin ?? 0) || byProject(a, b)),
+})
+
+/** Projects with more than one session on the board: those rows show their branch to tell them apart. */
+export const sharedProjects = (rows: readonly BoardRow[]): Set<string> => {
+  const seen = new Set<string>()
+  const shared = new Set<string>()
   for (const row of rows) {
-    if (row.state === 'waiting') continue
-    const group = groups.find(g => g.project === row.project)
-    if (group === undefined) groups.push({ project: row.project, rows: [row] })
-    else group.rows.push(row)
+    if (seen.has(row.project)) shared.add(row.project)
+    seen.add(row.project)
   }
-  return { waiting, groups }
+  return shared
 }
+
+/** Project colors: mid tones readable on light and dark, none red, yellow or green, which mean a state. */
+export const PROJECT_COLORS: readonly string[] = [
+  '#378ADD',
+  '#7F77DD',
+  '#1D9E75',
+  '#D4537E',
+  '#85B7EB',
+  '#AFA9EC',
+  '#5DCAA5',
+  '#ED93B1',
+]
+
+/** Which color each project got, by index into PROJECT_COLORS; kept in `$.store` and shared by every session. */
+export type ColorIndex = Record<string, number>
+
+export const parseColorIndex = (value: unknown): ColorIndex => {
+  if (typeof value !== 'object' || value === null) return {}
+  const index: ColorIndex = {}
+  for (const [project, i] of Object.entries(value)) {
+    if (Number.isInteger(i) && (i as number) >= 0 && (i as number) < PROJECT_COLORS.length) index[project] = i as number
+  }
+  return index
+}
+
+/**
+ * Gives each project on the board that has no color yet one, and keeps it
+ * from then on: a color no project on the board has, the one fewest projects
+ * ever got among those (the lowest on a tie). Two projects on the board share
+ * a color only once more of them show than there are colors. Null when every
+ * project already has one.
+ */
+export const assignColors = (known: ColorIndex, projects: readonly string[]): ColorIndex | null => {
+  const next = { ...known }
+  let isChanged = false
+  for (const project of projects) {
+    if (next[project] !== undefined) continue
+    const shown = new Set(projects.flatMap(p => (next[p] === undefined ? [] : [next[p]])))
+    const uses = PROJECT_COLORS.map((_, i) => Object.values(next).filter(v => v === i).length)
+    const free = PROJECT_COLORS.map((_, i) => i).filter(i => !shown.has(i))
+    const pool = free.length > 0 ? free : PROJECT_COLORS.map((_, i) => i)
+    next[project] = pool.reduce((best, i) => ((uses[i] ?? 0) < (uses[best] ?? 0) ? i : best))
+    isChanged = true
+  }
+  return isChanged ? next : null
+}
+
+/** The colors of the projects on the board, by name. */
+export const colorsOf = (index: ColorIndex, projects: readonly string[]): Record<string, string> =>
+  Object.fromEntries(
+    projects.flatMap((p): [string, string][] => {
+      const color = index[p] === undefined ? undefined : PROJECT_COLORS[index[p]]
+      return color === undefined ? [] : [[p, color]]
+    }),
+  )
 
 export const ICONS: Record<RowState, string> = {
   waiting: '🔴',
@@ -559,25 +640,35 @@ export const statusLine = (rows: readonly BoardRow[]): string | undefined => {
 }
 
 /**
- * The band above the prompt: the other session that needs you most (one
- * waiting, else stuck, else finished) and a count of the rest. Null when the
+ * The band above the prompt, over the other sessions: those that need you
+ * (waiting, then stuck), those working, and how many finished. Null when the
  * band is off, or set to show only when needed and nothing is.
  */
-export type Band = {
-  lead: BoardRow | null
-  /** Other sessions waiting for you; above one, the band counts them instead of naming one. */
-  waitingCount: number
-  /** The status line over the other sessions. */
-  summary: string | undefined
-}
+export type Band = { urgent: BoardRow[]; working: BoardRow[]; doneCount: number }
 
 export const bandOf = (rows: readonly BoardRow[], mode: BandMode): Band | null => {
   if (mode === 'off') return null
   const others = rows.filter(r => !r.isSelf)
-  const waiting = others.filter(r => r.state === 'waiting')
-  const lead = waiting[0] ?? others.find(r => r.state === 'stuck') ?? others.find(r => r.state === 'done') ?? null
-  if (mode === 'auto' && lead === null) return null
-  return { lead, waitingCount: waiting.length, summary: statusLine(others) }
+  const urgent = [
+    ...others.filter(r => r.state === 'waiting').sort(byProject),
+    ...others.filter(r => r.state === 'stuck').sort(byProject),
+  ]
+  if (mode === 'auto' && urgent.length === 0) return null
+  return {
+    urgent,
+    working: others.filter(r => r.state === 'running').sort(byProject),
+    doneCount: others.filter(r => r.state === 'done').length,
+  }
+}
+
+/** Rows the detailed band lists at most. */
+export const BAND_ROWS = 4
+
+/** The detailed band's rows: who needs you, then what is working; and how many did not fit. */
+export const bandRows = (band: Band): { rows: BoardRow[]; more: number } => {
+  const all = [...band.urgent, ...band.working]
+  const rows = all.slice(0, BAND_ROWS)
+  return { rows, more: all.length - rows.length }
 }
 
 export type Transition = { kind: 'waiting' | 'done'; row: BoardRow }
@@ -615,33 +706,117 @@ export const waitingText = (row: BoardRow, s: Strings): string => {
   return s.waitFor(row.waitingFor)
 }
 
-/** What the band says about its lead row, after the title; the whole text when several wait. */
-export const bandText = (band: Band, s: Strings): string | null => {
-  const row = band.lead
-  if (band.waitingCount > 1) return s.bandWaiting(band.waitingCount)
-  if (row === null) return null
-  if (row.state === 'waiting') return waitingText(row, s)
-  if (row.state === 'stuck') return s.stuck(s.minutes(row.sinceMin ?? 0))
-  return s.done
+/** Why a row needs you: what it waits for, or how long it has been stuck. */
+export const urgentText = (row: BoardRow, s: Strings): string =>
+  row.state === 'stuck' ? s.stuck(s.minutes(row.sinceMin ?? 0)) : waitingText(row, s)
+
+/** What the detailed band leaves out: rows past its last, and the finished sessions; null when nothing. */
+export const restText = (band: Band, more: number, s: Strings): string | null => {
+  const parts = [...(more > 0 ? [s.more(more)] : []), ...(band.doneCount > 0 ? [s.doneCount(band.doneCount)] : [])]
+  return parts.length === 0 ? null : parts.join(' · ')
 }
 
-/** The row's second line: phase, agents, time, lines changed. */
-export const detailText = (row: BoardRow, s: Strings): string => {
-  const agents = row.agentsTotal > 0 ? [s.agents(row.agentsDone, row.agentsTotal)] : []
-  const changed = row.added > 0 || row.removed > 0 ? [`+${row.added} −${row.removed}`] : []
-  const elapsed = row.elapsedMin === null ? [] : [s.minutes(row.elapsedMin)]
-  const phase = row.phase === null ? s.running : s.phases[row.phase]
-  const parts: string[] =
-    row.state === 'waiting'
-      ? [waitingText(row, s), ...agents, ...elapsed]
-      : row.state === 'running'
-        ? [phase, ...agents, ...elapsed, ...changed]
-        : row.state === 'stuck'
-          ? [phase, s.stuck(s.minutes(row.sinceMin ?? 0)), ...agents, ...changed]
-          : row.state === 'done'
-            ? [s.done, ...(row.elapsedMin === null ? [] : [s.took(s.minutes(row.elapsedMin))]), ...changed, (row.sinceMin ?? 0) === 0 ? s.justNow : s.ago(s.minutes(row.sinceMin ?? 0))]
-            : [s.offline(s.minutes(row.sinceMin ?? 0))]
-  return parts.join(' · ')
+/** How many other sessions work and finished: `2 in progress · 3 done`; null when none. */
+export const countsText = (band: Band, s: Strings): string | null => {
+  const parts = [
+    ...(band.working.length > 0 ? [s.workingCount(band.working.length)] : []),
+    ...(band.doneCount > 0 ? [s.doneCount(band.doneCount)] : []),
+  ]
+  return parts.length === 0 ? null : parts.join(' · ')
+}
+
+const agoText = (minutes: number | null, s: Strings): string =>
+  (minutes ?? 0) === 0 ? s.justNow : s.ago(s.minutes(minutes ?? 0))
+
+/** A row's top right: time for work, how long when stuck or offline, when it finished. */
+export const metaText = (row: BoardRow, s: Strings): string =>
+  row.state === 'stuck'
+    ? s.stuck(s.minutes(row.sinceMin ?? 0))
+    : row.state === 'offline'
+      ? s.offline(s.minutes(row.sinceMin ?? 0))
+      : row.state === 'done'
+        ? agoText(row.sinceMin, s)
+        : row.elapsedMin === null
+          ? ''
+          : row.elapsedMin === 0
+            ? s.justStarted
+            : s.minutes(row.elapsedMin)
+
+/** `agents 1/2`, or null for a turn that started none. */
+export const agentsText = (row: BoardRow, s: Strings): string | null =>
+  row.agentsTotal > 0 ? s.agents(row.agentsDone, row.agentsTotal) : null
+
+// ---- Fitting a line
+
+/** Cells a character takes: two for wide ones (CJK, fullwidth, emoji), one for the rest. */
+const charWidth = (ch: string): number => {
+  const c = ch.codePointAt(0) ?? 0
+  const isWide =
+    (c >= 0x1100 && c <= 0x115f) ||
+    (c >= 0x2e80 && c <= 0xa4cf) ||
+    (c >= 0xac00 && c <= 0xd7a3) ||
+    (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xfe30 && c <= 0xfe4f) ||
+    (c >= 0xff00 && c <= 0xff60) ||
+    (c >= 0xffe0 && c <= 0xffe6) ||
+    (c >= 0x1f300 && c <= 0x1faff) ||
+    (c >= 0x20000 && c <= 0x3fffd)
+  return isWide ? 2 : 1
+}
+
+/** Cells a string takes. */
+export const textWidth = (text: string): number => {
+  let w = 0
+  for (const ch of text) w += charWidth(ch)
+  return w
+}
+
+/** The text cut to `cols` cells, an ellipsis where it was cut. */
+export const fit = (text: string, cols: number): string => {
+  if (textWidth(text) <= cols) return text
+  if (cols <= 0) return ''
+  let out = ''
+  let w = 0
+  for (const ch of text) {
+    const cw = charWidth(ch)
+    if (w + cw > cols - 1) break
+    out += ch
+    w += cw
+  }
+  return `${out}…`
+}
+
+/**
+ * The parts of one line, cut to `cols` cells together: the part at `shrink`
+ * gives way first (down to a few cells), then the line is cut at its end, the
+ * parts past the cut left empty. The surface then never has to wrap or cut.
+ */
+export const fitParts = <const T extends readonly string[]>(parts: T, cols: number, shrink = 0): { [K in keyof T]: string } =>
+  fitList(parts, cols, shrink) as { [K in keyof T]: string }
+
+const fitList = (parts: readonly string[], cols: number, shrink: number): string[] => {
+  const over = parts.reduce((sum, p) => sum + textWidth(p), 0) - cols
+  if (over <= 0) return [...parts]
+  const out = [...parts]
+  const target = out[shrink] ?? ''
+  const width = textWidth(target)
+  out[shrink] = fit(target, Math.max(width - over, Math.min(width, 6)))
+  let budget = cols
+  return out.map(p => {
+    const kept = fit(p, budget)
+    budget -= textWidth(kept)
+    return kept
+  })
+}
+
+/** What shows when the pointer is on a row: branch, how long a finished turn took, lines changed. */
+export const hoverText = (row: BoardRow, s: Strings): string | null => {
+  const parts = [
+    ...(row.branch === null ? [] : [row.branch]),
+    ...(row.state === 'done' && row.elapsedMin !== null ? [s.took(s.minutes(row.elapsedMin))] : []),
+    ...(row.added > 0 || row.removed > 0 ? [`+${row.added} −${row.removed}`] : []),
+  ]
+  return parts.length === 0 ? null : parts.join(' · ')
 }
 
 /**
@@ -676,6 +851,42 @@ export const phaseBar = (row: BoardRow): PhaseBar | null => {
   if (row.phase === null || (row.state !== 'running' && row.state !== 'stuck' && row.state !== 'waiting')) return null
   const n = PHASES.indexOf(row.phase) + 1
   return { filled: '■'.repeat(n), empty: '□'.repeat(PHASES.length - n) }
+}
+
+export const PHASE_BAR_WIDTH = 40
+export const PHASE_BAR_HEIGHT = 6
+
+/** Lit steps take the state's color: amber working, orange stuck, red waiting. */
+const BAR_COLORS = { running: '#EF9F27', stuck: '#D85A30', waiting: '#E24B4A', track: '#8F8B8340' }
+
+/** The phase bar as a picture: four rounded steps, lit up to the phase reached in the state's color. */
+export const phaseBarSvg = (row: BoardRow): string | null => {
+  const bar = phaseBar(row)
+  if (bar === null) return null
+  const lit = row.state === 'waiting' ? BAR_COLORS.waiting : row.state === 'stuck' ? BAR_COLORS.stuck : BAR_COLORS.running
+  const gap = 2
+  const w = (PHASE_BAR_WIDTH - gap * (PHASES.length - 1)) / PHASES.length
+  const steps = PHASES.map((_, i) => {
+    const fill = i < bar.filled.length ? lit : BAR_COLORS.track
+    return `<rect x="${i * (w + gap)}" y="0" width="${w}" height="${PHASE_BAR_HEIGHT}" rx="2" fill="${fill}"/>`
+  })
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${PHASE_BAR_WIDTH}" height="${PHASE_BAR_HEIGHT}" viewBox="0 0 ${PHASE_BAR_WIDTH} ${PHASE_BAR_HEIGHT}">${steps.join('')}</svg>`
+}
+
+/** Cells the bar picture is given in a line, its margin included. */
+export const BAR_CELLS = 6
+
+/** The words after a row's bar: the phase, and the agents when the turn started any; and the cells the bar takes. */
+export type Progress = { text: string; barCells: number }
+
+export const progressOf = (row: BoardRow, s: Strings, hasPicture: boolean): Progress => {
+  const hasBar = phaseBar(row) !== null
+  const phase = row.phase === null ? s.running : s.steps[row.phase]
+  const agents = agentsText(row, s)
+  return {
+    text: `${hasBar ? ' ' : ''}${phase}${agents === null ? '' : ` · ${agents}`}`,
+    barCells: hasBar ? (hasPicture ? BAR_CELLS : PHASES.length) : 0,
+  }
 }
 
 /** What a working row is doing: its latest action and when it began; a stuck row says how long already. */

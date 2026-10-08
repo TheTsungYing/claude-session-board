@@ -135,7 +135,7 @@ test('the board lists other sessions and tells when one waits', async ($, on) =>
   expect(toasts).toEqual(['“Invoice export” waiting for your input'])
 
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ key: 'jump-other' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'go-other' })).not.toBe(undefined)
   await ui.unmount()
 })
 
@@ -208,7 +208,7 @@ test('the board opens at start when set to', async ($, on) => {
   expect(opened).toEqual(['session-board'])
 })
 
-test('the band shows the session waiting for you and opens the board', async ($, on) => {
+test('the band shows the session waiting for you and switches to it', async ($, on) => {
   const { clock, opened, ran, session } = world(on)
   session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
   session(2, { sessionId: 'other', name: 'Offer form', status: 'busy', statusUpdatedAt: T0, hostSessionId: 'local_x' })
@@ -227,21 +227,21 @@ test('the band shows the session waiting for you and opens the board', async ($,
   expect(await ui.find({ text: 'waiting for your input' })).not.toBe(undefined)
   // Drawn above whatever is beneath, not in its place.
   expect(await ui.find({ text: /^beneath$/ })).not.toBe(undefined)
-  await ui.press({ key: 'band-jump' })
+  await ui.press({ key: 'band-go-other' })
   expect(ran.at(-1)).toEqual(['explorer.exe', 'claude://claude.ai/epitaxy/local_x'])
-  await ui.press({ key: 'band-board' })
-  expect(opened).toContain('session-board')
   await ui.unmount()
 })
 
 test('the settings section turns the band off for every session', async ($, on) => {
-  const { clock, session } = world(on, { settings: { band: 'always' } })
+  const { clock, opened, session } = world(on, { settings: { band: 'always' } })
   session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
   await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
   await clock.advance(5 * SECOND)
 
   let band = await $.ui.mount(BAND)
   expect(await band.find({ text: 'No other session is working' })).not.toBe(undefined)
+  await band.press({ key: 'band-board' })
+  expect(opened).toEqual(['session-board'])
   await band.unmount()
 
   const pane = await $.ui.mount(PANE)

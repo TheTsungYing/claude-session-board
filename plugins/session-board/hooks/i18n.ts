@@ -1,4 +1,4 @@
-import type { BandMode, Language, Phase } from '../types'
+import type { BandDetail, BandMode, Language, Phase } from '../types'
 
 export type Strings = {
   paneTitle: string
@@ -6,22 +6,27 @@ export type Strings = {
   paneUnplaced: (reason: string) => string
   usage: (command: string) => string
   languageSet: (name: string) => string
-  /** The section of sessions waiting for you. */
-  waitingSection: string
+  /** The pane's sections. */
+  needsYou: string
+  inProgress: string
+  finished: (n: number) => string
+  clearDone: string
   empty: string
   /** Only sessions running this mod show: the sessions files could not be read. */
   fallback: string
   here: string
   terminal: string
+  /** The button that switches to a session. */
+  go: string
   /** Why it waits. */
   waitApprove: (tool: string) => string
   waitAnswer: string
   waitInput: string
   waitFor: (reason: string) => string
-  phases: Record<Phase, string>
+  /** A phase as the bar names it, and as the steps on hover do. */
+  steps: Record<Phase, string>
   running: string
   stuck: (minutes: string) => string
-  done: string
   offline: (minutes: string) => string
   agents: (done: number, total: number) => string
   /** Minutes, short. */
@@ -29,17 +34,18 @@ export type Strings = {
   ago: (duration: string) => string
   /** Finished less than a minute ago. */
   justNow: string
+  /** Running less than a minute. */
+  justStarted: string
   took: (duration: string) => string
-  recent: string
-  agentsHeading: string
-  dismiss: string
-  jumpHint: string
   toastWaiting: (title: string, reason: string) => string
   toastDone: (title: string) => string
   /** The latest action and when it began. */
   actionAt: (action: string, when: string) => string
-  /** The band: several sessions wait, nothing else to show, the button that opens the board. */
-  bandWaiting: (n: number) => string
+  /** The band. */
+  needYouMany: (n: number) => string
+  workingCount: (n: number) => string
+  doneCount: (n: number) => string
+  more: (n: number) => string
   bandIdle: string
   openBoard: string
   /** The settings section. */
@@ -47,6 +53,8 @@ export type Strings = {
   settingLanguage: string
   settingBand: string
   bandModes: Record<BandMode, string>
+  settingBandDetail: string
+  bandDetails: Record<BandDetail, string>
   settingAutoOpen: string
   settingToastOnDone: string
   settingStuck: string
@@ -62,39 +70,44 @@ const en: Strings = {
   paneUnplaced: reason => `The board is open but not drawn yet (${reason})`,
   usage: command => `/${command} opens the board · /${command} lang en|zh-TW switches the language`,
   languageSet: name => `Language: ${name}`,
-  waitingSection: 'Waiting for you',
+  needsYou: 'Needs you',
+  inProgress: 'In progress',
+  finished: n => `Finished ${n}`,
+  clearDone: '× Clear',
   empty: 'No session is working or recently finished.',
   fallback: "Claude Code's session list could not be read: only sessions running this mod show.",
   here: 'here',
   terminal: 'terminal',
+  go: 'Go',
   waitApprove: tool => `waiting for approval: ${tool}`,
   waitAnswer: 'waiting for your answer',
   waitInput: 'waiting for your input',
   waitFor: reason => `waiting: ${reason}`,
-  phases: { explore: 'exploring', implement: 'implementing', verify: 'verifying', wrapup: 'wrapping up' },
-  running: 'running',
+  steps: { explore: 'Explore', implement: 'Build', verify: 'Verify', wrapup: 'Wrap up' },
+  running: 'Running',
   stuck: minutes => `no progress for ${minutes}`,
-  done: 'done',
   offline: minutes => `no heartbeat for ${minutes}`,
   agents: (done, total) => `agents ${done}/${total}`,
   minutes: n => `${n}m`,
   ago: duration => `${duration} ago`,
   justNow: 'just now',
+  justStarted: 'just started',
   took: duration => `took ${duration}`,
-  recent: 'Recent actions',
-  agentsHeading: 'Agents',
-  dismiss: '× Clear finished',
-  jumpHint: 'Click a title to switch to that session',
   toastWaiting: (title, reason) => `“${title}” ${reason}`,
   toastDone: title => `“${title}” finished`,
   actionAt: (action, when) => `${action} (${when})`,
-  bandWaiting: n => `${n} sessions are waiting for you`,
+  needYouMany: n => `${n} sessions need you`,
+  workingCount: n => `${n} in progress`,
+  doneCount: n => `${n} done`,
+  more: n => `${n} more`,
   bandIdle: 'No other session is working',
   openBoard: 'Board',
   settings: 'Settings',
   settingLanguage: 'Language',
-  settingBand: 'Band above the prompt',
-  bandModes: { auto: 'When needed', always: 'Always', off: 'Off' },
+  settingBand: 'Show the band',
+  bandModes: { auto: 'When needed', always: 'Always', off: 'Never' },
+  settingBandDetail: 'Band detail',
+  bandDetails: { compact: 'Compact', standard: 'Standard', detailed: 'Detailed' },
   settingAutoOpen: 'Open the board when a session starts',
   settingToastOnDone: 'Toast when a session finishes',
   settingStuck: 'Stuck after',
@@ -108,39 +121,44 @@ const zhTW: Strings = {
   paneUnplaced: reason => `看板已開啟，但還沒顯示（${reason}）`,
   usage: command => `/${command} 開啟看板 · /${command} lang en|zh-TW 切換語言`,
   languageSet: name => `語言：${name}`,
-  waitingSection: '等你',
+  needsYou: '需要你',
+  inProgress: '進行中',
+  finished: n => `已完成 ${n}`,
+  clearDone: '× 收起',
   empty: '目前沒有執行中或剛完成的 session。',
   fallback: '讀不到 Claude Code 的 session 清單，只顯示有載入這個 mod 的 session。',
   here: '這裡',
   terminal: '終端機',
+  go: '前往',
   waitApprove: tool => `等你授權：${tool}`,
   waitAnswer: '等你回答',
   waitInput: '等你輸入',
   waitFor: reason => `等你：${reason}`,
-  phases: { explore: '探索中', implement: '實作中', verify: '驗證中', wrapup: '收尾中' },
+  steps: { explore: '探索', implement: '實作', verify: '驗證', wrapup: '收尾' },
   running: '執行中',
   stuck: minutes => `卡住 ${minutes}`,
-  done: '完成',
   offline: minutes => `失聯 ${minutes}`,
   agents: (done, total) => `代理 ${done}/${total}`,
   minutes: n => `${n} 分`,
   ago: duration => `${duration}前`,
   justNow: '剛剛',
+  justStarted: '剛開始',
   took: duration => `用時 ${duration}`,
-  recent: '最近動作',
-  agentsHeading: '子代理',
-  dismiss: '× 收起已完成',
-  jumpHint: '點標題切換到該 session',
   toastWaiting: (title, reason) => `「${title}」${reason}`,
   toastDone: title => `「${title}」完成了`,
   actionAt: (action, when) => `${action}（${when}）`,
-  bandWaiting: n => `${n} 個 session 在等你`,
+  needYouMany: n => `${n} 個 session 需要你`,
+  workingCount: n => `${n} 進行中`,
+  doneCount: n => `${n} 完成`,
+  more: n => `還有 ${n} 個`,
   bandIdle: '沒有其他 session 在工作',
   openBoard: '看板',
   settings: '設定',
   settingLanguage: '語言',
-  settingBand: '輸入框上方橫帶',
+  settingBand: '橫帶何時顯示',
   bandModes: { auto: '有事才出現', always: '永遠顯示', off: '不顯示' },
+  settingBandDetail: '橫帶內容',
+  bandDetails: { compact: '精簡', standard: '標準', detailed: '詳細' },
   settingAutoOpen: '開 session 時自動打開看板',
   settingToastOnDone: '完成時跳通知',
   settingStuck: '卡住門檻',

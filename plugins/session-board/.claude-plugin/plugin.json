@@ -19,6 +19,13 @@
       "default": "auto",
       "options": ["auto", "always", "off"]
     },
+    "bandDetail": {
+      "type": "string",
+      "title": "Band detail",
+      "description": "compact: who needs you; standard: and the counts; detailed: a few rows with progress",
+      "default": "compact",
+      "options": ["compact", "standard", "detailed"]
+    },
     "autoOpen": {
       "type": "boolean",
       "title": "Open the board when a session starts",

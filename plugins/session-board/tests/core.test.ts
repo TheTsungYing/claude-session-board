@@ -6,13 +6,17 @@ import {
   SECOND,
   actionOf,
   actionText,
+  assignColors,
   bandOf,
-  bandText,
+  bandRows,
+  fit,
+  fitParts,
   buildBoard,
+  countsText,
   endedTaskIds,
-  detailText,
-  groupRows,
+  hoverText,
   lineDelta,
+  metaText,
   newRecord,
   newTurn,
   parseBoardArgs,
@@ -21,10 +25,15 @@ import {
   parseSessionEntry,
   parseSettings,
   phaseBar,
+  phaseBarSvg,
   phaseOf,
+  progressOf,
   projectFromGitDir,
   projectOf,
   readConfig,
+  restText,
+  sectionsOf,
+  sharedProjects,
   staleFiles,
   startTurn,
   stateOf,
@@ -32,6 +41,7 @@ import {
   statusLine,
   stuckChoices,
   transitions,
+  urgentText,
   withAgentCall,
   withAgentDone,
   withAgentId,
@@ -141,10 +151,18 @@ describe('settings and arguments', () => {
   const DEFAULTS = readConfig({})
 
   test('config falls back to defaults', () => {
-    expect(DEFAULTS).toEqual({ language: 'en', band: 'auto', autoOpen: false, toastOnDone: true, stuckMinutes: 10 })
+    expect(DEFAULTS).toEqual({
+      language: 'en',
+      band: 'auto',
+      bandDetail: 'compact',
+      autoOpen: false,
+      toastOnDone: true,
+      stuckMinutes: 10,
+    })
     expect(readConfig({ language: 'zh-TW', band: 'always', autoOpen: true, stuckMinutes: 0, toastOnDone: false })).toEqual({
       language: 'zh-TW',
       band: 'always',
+      bandDetail: 'compact',
       autoOpen: true,
       toastOnDone: false,
       stuckMinutes: 1,
@@ -167,6 +185,7 @@ describe('settings and arguments', () => {
     expect(withSetting(DEFAULTS, 'autoOpen', 'on')?.autoOpen).toBe(true)
     expect(withSetting(DEFAULTS, 'toastOnDone', 'off')?.toastOnDone).toBe(false)
     expect(withSetting(DEFAULTS, 'stuckMinutes', '30')?.stuckMinutes).toBe(30)
+    expect(withSetting(DEFAULTS, 'bandDetail', 'detailed')?.bandDetail).toBe('detailed')
     expect(withSetting(DEFAULTS, 'band', 'loud')).toBe(null)
     expect(withSetting(DEFAULTS, 'autoOpen', 'true')).toBe(null)
     expect(withSetting(DEFAULTS, 'stuckMinutes', '0')).toBe(null)
@@ -344,24 +363,38 @@ describe('the board', () => {
     expect(rows[0]?.title).toBe('Add the invoice export')
   })
 
-  test('waiting first, then by project and state', () => {
+  test('three sections, each project kept together', () => {
     const rows = buildBoard(
       input({
         sessions: [
           entry({ sessionId: 'a', cwd: 'D:\\kb', status: 'busy', name: 'Search' }),
           entry({ sessionId: 'b', cwd: 'D:\\erp', status: 'busy', name: 'Rounding' }),
           entry({ sessionId: 'c', cwd: 'D:\\kb', status: 'waiting', name: 'Offer form' }),
+          entry({ sessionId: 'd', cwd: 'D:\\erp', status: 'busy', name: 'Export' }),
         ],
       }),
     )
-    const { waiting, groups } = groupRows(rows)
-    expect(waiting.map(r => r.title)).toEqual(['Offer form'])
-    expect(groups.map(g => g.project)).toEqual(['erp', 'kb'])
-    expect(statusLine(rows)).toBe('🔴1 🟡2')
+    const { urgent, working, done } = sectionsOf(rows)
+    expect(urgent.map(r => r.title)).toEqual(['Offer form'])
+    expect(working.map(r => r.title)).toEqual(['Export', 'Rounding', 'Search'])
+    expect(done).toEqual([])
+    expect([...sharedProjects(rows)].sort()).toEqual(['erp', 'kb'])
+    expect(statusLine(rows)).toBe('🔴1 🟡3')
     expect(statusLine([])).toBe(undefined)
   })
 
-  test('the band names the other session that needs you most', () => {
+  test('a new project gets a color no project on the board has, and keeps it', () => {
+    const first = assignColors({}, ['kb', 'erp', 'board'])
+    expect(first).toEqual({ kb: 0, erp: 1, board: 2 })
+    expect(assignColors(first ?? {}, ['kb', 'erp'])).toBe(null)
+    // erp left the board: the newcomer still avoids the colors on it, and the least used.
+    expect(assignColors({ kb: 0, erp: 1, board: 2 }, ['kb', 'board', 'shop'])).toEqual({ kb: 0, erp: 1, board: 2, shop: 3 })
+    // Every color on the board: the newcomer shares the least used one.
+    const full = Object.fromEntries(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((p, i) => [p, i]))
+    expect(assignColors({ ...full, z: 0 }, [...Object.keys(full), 'y'])?.y).toBe(1)
+  })
+
+  test('the band lists the other sessions that need you, waiting first', () => {
     const rows = buildBoard(
       input({
         sessions: [
@@ -372,26 +405,41 @@ describe('the board', () => {
       }),
     )
     const band = bandOf(rows, 'auto')
-    expect(band?.lead?.title).toBe('Offer form')
-    expect(band?.waitingCount).toBe(1)
     // This session's own wait is left out.
-    expect(band?.summary).toBe('🔴1 🟡1')
-    expect(band === null ? null : bandText(band, STRINGS.en)).toBe('waiting for your input')
+    expect(band?.urgent.map(r => r.title)).toEqual(['Offer form'])
+    expect(band?.working.map(r => r.title)).toEqual(['Search'])
+    expect(band === null ? null : countsText(band, STRINGS['zh-TW'])).toBe('1 進行中')
     expect(bandOf(rows, 'off')).toBe(null)
 
-    const two = rows.map(r => (r.sessionId === 'a' ? { ...r, state: 'waiting' as const } : r))
-    const both = bandOf(two, 'auto')
-    expect(both?.waitingCount).toBe(2)
-    expect(both === null ? null : bandText(both, STRINGS['zh-TW'])).toBe('2 個 session 在等你')
+    const stuck = rows.map(r => (r.sessionId === 'a' ? { ...r, state: 'stuck' as const, sinceMin: 11 } : r))
+    const both = bandOf(stuck, 'auto')
+    expect(both?.urgent.map(r => r.title)).toEqual(['Offer form', 'Search'])
+    expect(both?.urgent.map(r => urgentText(r, STRINGS['zh-TW']))).toEqual(['等你輸入', '卡住 11 分'])
   })
 
   test('with nothing needing you the band shows only when set to always', () => {
-    const rows = buildBoard(
-      input({ sessions: [entry({ sessionId: 'a', status: 'busy', name: 'Search' })] }),
-    )
+    const rows = buildBoard(input({ sessions: [entry({ sessionId: 'a', status: 'busy', name: 'Search' })] }))
     expect(bandOf(rows, 'auto')).toBe(null)
-    expect(bandOf(rows, 'always')).toEqual({ lead: null, waitingCount: 0, summary: '🟡1' })
-    expect(bandOf([], 'always')).toEqual({ lead: null, waitingCount: 0, summary: undefined })
+    const band = bandOf(rows, 'always')
+    expect(band?.urgent).toEqual([])
+    expect(band === null ? null : countsText(band, STRINGS.en)).toBe('1 in progress')
+    const empty = bandOf([], 'always')
+    expect(empty === null ? 'x' : countsText(empty, STRINGS.en)).toBe(null)
+  })
+
+  test('the detailed band lists four rows and counts the rest', () => {
+    const rows = buildBoard(
+      input({
+        sessions: ['a', 'b', 'c', 'd', 'e', 'f'].map((id, i) =>
+          entry({ sessionId: id, pid: 100 + i, status: i < 2 ? 'waiting' : 'busy', name: `Task ${id}` }),
+        ),
+      }),
+    )
+    const band = bandOf(rows, 'always')
+    const listed = band === null ? null : bandRows(band)
+    expect(listed?.rows.map(r => r.title)).toEqual(['Task a', 'Task b', 'Task c', 'Task d'])
+    expect(listed?.more).toBe(2)
+    expect(band === null || listed === null ? null : restText(band, listed.more, STRINGS.en)).toBe('2 more')
   })
 
   test('a placeholder title gives way to the prompt', () => {
@@ -416,13 +464,24 @@ describe('the board', () => {
     expect(transitions(before, done.map(r => ({ ...r, isSelf: true })))).toEqual([])
   })
 
-  test('the detail line reads in both languages', () => {
+  test('a line is cut to the cells it has, wide characters taking two', () => {
+    expect(fit('Search', 10)).toBe('Search')
+    expect(fit('生產備料選項優化評估', 9)).toBe('生產備料…')
+    expect(fit('ai-kb-chenyunpaochuan-erp', 12)).toBe('ai-kb-cheny…')
+    // The project gives way before the reason is cut.
+    expect(fitParts(['ai-kb-chenyunpaochuan-erp', ' · ', '等你輸入'], 20, 0)).toEqual(['ai-kb-ch…', ' · ', '等你輸入'])
+    // Past the shrinking part's floor, the line is cut at its end.
+    expect(fitParts(['erp', ' · ', 'waiting for approval: Bash'], 12, 0)).toEqual(['erp', ' · ', 'waiti…'])
+  })
+
+  test('a card reads in both languages', () => {
     const [row] = buildBoard(
       input({
         sessions: [entry({ status: 'busy' })],
         records: [
           record({
             heartbeatAt: T0 + 12 * MINUTE,
+            branch: 'feat-invoice',
             turn: turn({
               phase: 'implement',
               added: 120,
@@ -438,8 +497,9 @@ describe('the board', () => {
         stuckMs: 60 * MINUTE,
       }),
     )
-    expect(row === undefined ? '' : detailText(row, STRINGS.en)).toBe('implementing · agents 1/2 · 12m · +120 −34')
-    expect(row === undefined ? '' : detailText(row, STRINGS['zh-TW'])).toBe('實作中 · 代理 1/2 · 12 分 · +120 −34')
+    expect(row === undefined ? '' : metaText(row, STRINGS.en)).toBe('12m')
+    expect(row === undefined ? null : progressOf(row, STRINGS['zh-TW'], true)).toEqual({ text: ' 實作 · 代理 1/2', barCells: 6 })
+    expect(row === undefined ? '' : hoverText(row, STRINGS.en)).toBe('feat-invoice · +120 −34')
 
     const [asking] = buildBoard(
       input({
@@ -447,7 +507,7 @@ describe('the board', () => {
         records: [record({ turn: turn(), waiting: { since: T0, tool: 'Bash' } })],
       }),
     )
-    expect(asking === undefined ? '' : detailText(asking, STRINGS['zh-TW'])).toBe('等你授權：Bash · 0 分')
+    expect(asking === undefined ? '' : urgentText(asking, STRINGS['zh-TW'])).toBe('等你授權：Bash')
   })
 })
 
@@ -480,6 +540,10 @@ describe('progress', () => {
     // No phase yet: no bar, and the detail line says it runs.
     const starting = rowAt(T0 + 3 * MINUTE, { phase: null })
     expect(starting === undefined ? 'x' : phaseBar(starting)).toBe(null)
+    expect(starting === undefined ? 'x' : phaseBarSvg(starting)).toBe(null)
+    const svg = row === undefined ? null : phaseBarSvg(row)
+    expect(svg?.match(/<rect /g)?.length).toBe(4)
+    expect(svg?.match(/fill="#EF9F27"/g)?.length).toBe(2)
   })
 
   test('the latest action shows with when it began', () => {
