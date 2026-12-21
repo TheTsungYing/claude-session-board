@@ -12,7 +12,9 @@ import {
   BAND_DETAILS,
   BAND_MODES,
   DISMISSED_FILE,
+  GUIDE,
   HEARTBEAT_MS,
+  INDENT_CELLS,
   LAG_MS,
   MINUTE,
   PHASES,
@@ -24,6 +26,7 @@ import {
   LANGUAGES,
   actionText,
   agentIdsOf,
+  agentLines,
   appSessionsOf,
   appText,
   bandOf,
@@ -35,9 +38,11 @@ import {
   colorsOf,
   continuesTurn,
   countsText,
+  doneLine,
   fit,
   fitParts,
-  hoverText,
+  groupsOf,
+  hoverLine,
   isReportTool,
   isSharedFresh,
   jitterOf,
@@ -76,6 +81,8 @@ import {
   transitions,
   unlistedEntries,
   unreadCount,
+  unseenParent,
+  urgentLine,
   urgentText,
   waitingText,
   withAgents,
@@ -86,9 +93,10 @@ import {
   withToolStart,
   withTurnStart,
   withWrap,
+  workingLine,
   wrapOf,
 } from './core'
-import type { ListedAgent } from './core'
+import type { ListedAgent, Placed, Tags } from './core'
 import { LANGUAGE_NAMES, STRINGS } from './i18n'
 
 const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), colors: {}, hasSessionList: true }
@@ -774,7 +782,8 @@ export const register: Register = (on, options) => {
       const tail = isUrgent ? urgentText(row, s) : progress === null ? '' : progressText(progress)
       const [title, sep, project, sep2, rest] = fitParts(
         [row.title, ' · ', row.project, isUrgent ? ' · ' : ' ', tail],
-        room - (go ? BUTTON_CELLS : 0) - (progress?.barCells ?? 0),
+        // Go, and the cell that sets it off from the text.
+        room - (go ? BUTTON_CELLS + 1 : 0) - (progress?.barCells ?? 0),
         2,
       )
       return (
@@ -892,90 +901,117 @@ export const register: Register = (on, options) => {
     // Cells the hover's Go takes beside a title.
     const goCells = (row: BoardRow) => (isDesktop && canJump(row) ? BUTTON_CELLS : 0)
     // Branch when the project shows more than once, and where the row is.
-    const tagsOf = (row: BoardRow) =>
-      [
-        shared.has(row.project) ? row.branch : null,
-        row.isSelf ? s.here : null,
-        row.isTerminal ? s.terminal : null,
-        row.isUnread ? s.unread : null,
-      ]
+    const tagsOf = (row: BoardRow): Tags => ({
+      branch: shared.has(row.project) ? row.branch : null,
+      marks: [row.isSelf ? s.here : null, row.isTerminal ? s.terminal : null, row.isUnread ? s.unread : null]
         .filter((t): t is string => t !== null)
         .map(t => ` · ${t}`)
-        .join('')
+        .join(''),
+    })
 
-    // Shown while the pointer is on the row (desktop): the steps, then branch and lines changed.
-    const hover = (row: BoardRow) => {
+    // A row that sits under the one above it is moved right as a whole: its
+    // first line opens with the guide, the lines under it are padded by the
+    // guide's cells, and every line is cut to the cells left. What a first
+    // line holds at its right stays at the pane's right edge.
+    const guide = (indent: number) =>
+      indent > 0 ? (
+        <Box width={INDENT_CELLS} flexShrink={0}>
+          <Text dimColor>{GUIDE}</Text>
+        </Box>
+      ) : null
+    const leftOf = (indent: number) => Math.max(0, indent - INDENT_CELLS)
+    const restOf = (indent: number) => Math.min(indent, INDENT_CELLS)
+
+    // Shown while the pointer is on the row (desktop): the steps, then branch,
+    // lines changed and the session it sits under when that one is not drawn above it.
+    const hover = (placed: Placed, room: number) => {
       if (!isDesktop) return null
-      const text = hoverText(row, s)
-      // The four phases, for a row whose bar is theirs: a task list's own bar already says how far it got.
-      const showSteps = row.phase !== null && row.state !== 'done' && row.planTotal === 0
-      if (text === null && !showSteps) return null
-      const stepsWidth = showSteps ? textWidth(PHASES.map(p => s.steps[p]).join(' › ')) : 0
+      const { row } = placed
+      const line = hoverLine(row, s, room, unseenParent(placed))
+      if (line === null) return null
       return (
         <Box display="none" hover={{ display: 'flex' }} flexDirection="row">
-          {showSteps
+          {line.hasSteps
             ? PHASES.map((p, i) => (
                 <Text key={`step-${p}`} dimColor={p !== row.phase}>
                   {i > 0 ? ` › ${s.steps[p]}` : s.steps[p]}
                 </Text>
               ))
             : null}
-          {text !== null ? <Text dimColor>{fit(showSteps ? ` · ${text}` : text, cols - stepsWidth)}</Text> : null}
+          {line.text !== '' ? <Text dimColor>{line.text}</Text> : null}
         </Box>
       )
     }
 
-    const urgentRow = (row: BoardRow) => {
-      const go = canJump(row)
-      const [project, tags, sep, reason] = fitParts([row.project, tagsOf(row), ' · ', urgentText(row, s)], cols, 0)
+    // Shown with it: the row's subagents still running, one line each.
+    const agentsOnHover = (row: BoardRow, room: number) => {
+      const lines = isDesktop ? agentLines(row, room) : []
+      if (lines.length === 0) return null
       return (
-        <Box key={`card-${row.sessionId}`} flexDirection="column">
+        <Box display="none" hover={{ display: 'flex' }} flexDirection="column">
+          {lines.map((line, i) => (
+            <Box key={`agent-${row.sessionId}-${i}`} paddingLeft={line.indent}>
+              <Text dimColor>{line.text}</Text>
+            </Box>
+          ))}
+        </Box>
+      )
+    }
+
+    const urgentRow = (placed: Placed) => {
+      const { row, indent } = placed
+      const room = cols - indent
+      const go = canJump(row)
+      const line = urgentLine(row, s, tagsOf(row), room)
+      return (
+        <Box key={`card-${row.sessionId}`} flexDirection="column" paddingLeft={leftOf(indent)}>
           <Box flexDirection="row" alignItems="center">
-            {title(row, cols - (go ? BUTTON_CELLS : 0))}
+            {guide(indent)}
+            {title(row, room - (go ? BUTTON_CELLS : 0))}
             <Box flexGrow={1} />
             {go ? <Button key={`go-${row.sessionId}`} label={s.go} onPress={jump(row)} /> : null}
           </Box>
-          <Box flexDirection="row">
-            <Text color={colorOf(view, row.project)}>{project}</Text>
-            <Text dimColor>{tags + sep}</Text>
-            <Text color="error">{reason}</Text>
+          <Box flexDirection="column" paddingLeft={restOf(indent)}>
+            <Box flexDirection="row">
+              <Text color={colorOf(view, row.project)}>{line.project}</Text>
+              <Text dimColor>{line.tags}</Text>
+            </Box>
+            <Text color="error">{line.reason}</Text>
+            {hover(placed, room)}
           </Box>
-          {hover(row)}
         </Box>
       )
     }
 
-    const workingRow = (row: BoardRow) => {
+    const workingRow = (placed: Placed) => {
+      const { row, indent } = placed
+      const room = cols - indent
       const meta = metaText(row, s)
       const tone = row.state === 'stuck' ? 'warning' : undefined
-      const progress = progressOf(row, s, Svg !== null)
-      // A task list's step gives way first, then the project; the count and the agents stay.
-      const fixed = progress.text + (progress.tail ?? '')
-      const step = fit(
-        progress.step ?? '',
-        cols - progress.barCells - textWidth(fixed) - Math.min(textWidth(row.project), 12) - textWidth(tagsOf(row)) - 3,
-      )
-      const detail = progress.text + step + (progress.tail ?? '')
-      const [project, tags, sep] = fitParts([row.project, tagsOf(row), ' · '], cols - progress.barCells - textWidth(detail), 0)
+      const line = workingLine(row, s, tagsOf(row), room, Svg !== null)
       const action = actionText(row, s)
       return (
-        <Box key={`card-${row.sessionId}`} flexDirection="column">
+        <Box key={`card-${row.sessionId}`} flexDirection="column" paddingLeft={leftOf(indent)}>
           <Box flexDirection="row" alignItems="center">
-            {title(row, cols - textWidth(meta) - 2 - goCells(row))}
+            {guide(indent)}
+            {title(row, room - textWidth(meta) - 2 - goCells(row))}
             <Box flexGrow={1} />
             {goOnHover(row)}
             <Text dimColor={tone === undefined} color={tone}>
               {meta}
             </Text>
           </Box>
-          <Box flexDirection="row" alignItems="center">
-            <Text color={colorOf(view, row.project)}>{project}</Text>
-            <Text dimColor>{tags + sep}</Text>
-            {bar(row)}
-            <Text dimColor>{detail}</Text>
+          <Box flexDirection="column" paddingLeft={restOf(indent)}>
+            <Box flexDirection="row" alignItems="center">
+              <Text color={colorOf(view, row.project)}>{line.project}</Text>
+              <Text dimColor>{line.tags + line.sep}</Text>
+              {bar(row)}
+              <Text dimColor>{line.detail}</Text>
+            </Box>
+            {action !== null ? <Text dimColor>{fit(action, room)}</Text> : null}
+            {hover(placed, room)}
+            {agentsOnHover(row, room)}
           </Box>
-          {action !== null ? <Text dimColor>{fit(action, cols)}</Text> : null}
-          {hover(row)}
         </Box>
       )
     }
@@ -983,23 +1019,37 @@ export const register: Register = (on, options) => {
     // As a working row, quieter: the title and when it finished, then the
     // project and the question it left, if any. One nobody has looked at yet
     // keeps its title at full strength.
-    const doneRow = (row: BoardRow) => {
+    const doneRow = (placed: Placed) => {
+      const { row, indent } = placed
+      const room = cols - indent
       const meta = metaText(row, s)
       // The question its turn left, where a row without one has nothing.
-      const [place, ask] = fitParts([row.project + tagsOf(row), row.ask === null ? '' : ` · ${row.ask}`], cols, 1)
+      const line = doneLine(row, tagsOf(row), room)
       return (
-        <Box key={`done-${row.sessionId}`} flexDirection="column">
+        <Box key={`done-${row.sessionId}`} flexDirection="column" paddingLeft={leftOf(indent)}>
           <Box flexDirection="row" alignItems="center">
-            {title(row, cols - textWidth(meta) - 2 - goCells(row), !row.isUnread)}
+            {guide(indent)}
+            {title(row, room - textWidth(meta) - 2 - goCells(row), !row.isUnread)}
             <Box flexGrow={1} />
             {goOnHover(row)}
             <Text dimColor>{meta}</Text>
           </Box>
-          <Text dimColor>{place + ask}</Text>
-          {hover(row)}
+          <Box flexDirection="column" paddingLeft={restOf(indent)}>
+            <Text dimColor>{line.place + line.ask}</Text>
+            {hover(placed, room)}
+          </Box>
         </Box>
       )
     }
+
+    // A section's rows: a session and those under it close together as one
+    // group, the section's own gap between the groups.
+    const groups = (rows: readonly BoardRow[], draw: (placed: Placed) => RenderElement) =>
+      groupsOf(rows).map(group => (
+        <Box key={`group-${group[0]?.row.sessionId ?? ''}`} flexDirection="column">
+          {group.map(draw)}
+        </Box>
+      ))
 
     const onOff = [
       { value: 'on', label: s.on },
@@ -1014,13 +1064,13 @@ export const register: Register = (on, options) => {
         {urgent.length > 0 ? (
           <Box key="urgent" flexDirection="column" gap={1}>
             <Text color="error">{s.needsYou}</Text>
-            {urgent.map(urgentRow)}
+            {groups(urgent, urgentRow)}
           </Box>
         ) : null}
         {working.length > 0 ? (
           <Box key="working" flexDirection="column" gap={1}>
             <Text dimColor>{s.inProgress}</Text>
-            {working.map(workingRow)}
+            {groups(working, workingRow)}
           </Box>
         ) : null}
         {done.length > 0 ? (
@@ -1036,7 +1086,7 @@ export const register: Register = (on, options) => {
               <Box flexGrow={1} />
               <Button key="dismiss" plain dimColor label={s.clearDone} onPress={() => quietly(dismiss?.())} />
             </Box>
-            {isDoneOpen ? done.map(doneRow) : null}
+            {isDoneOpen ? groups(done, doneRow) : null}
           </Box>
         ) : null}
         {Select !== null ? (

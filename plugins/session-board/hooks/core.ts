@@ -934,6 +934,13 @@ const shown = (state: RowState | null, isUnread = false): Shown | null => (state
  * mod's record still tells a stuck turn from a running one, knows a dialog
  * the moment it opens, and knows a plain answer from finished work. A record
  * or sessions file that changed after the app was asked overrides its mark.
+ *
+ * The app's `needs_input` is its sidebar mark, wider than a wait: it is set
+ * for any question left for the user, in the session or its side chat, even
+ * while the session runs, and stays until looked at. So a session whose
+ * record carries the engine's own state follows that record (a dialog open
+ * now, or a turn closed blocked) and the mark is not asked; only a session
+ * without the mod, or with an earlier version's record, takes it as waiting.
  */
 export const appStateOf = (
   app: AppSession,
@@ -950,7 +957,10 @@ export const appStateOf = (
       ? Math.max(turn?.startedAt ?? 0, turn?.endedAt ?? 0, record.waiting?.since ?? 0, record.state?.since ?? 0)
       : 0,
   )
-  if (app.state === null || newest > appAt) return shown(stateOf(entry, record, now, stuckMs, dismissedAt))
+  const knowsItself = isFresh && record.state != null
+  if (app.state === null || newest > appAt || (app.state === 'needs_input' && knowsItself)) {
+    return shown(stateOf(entry, record, now, stuckMs, dismissedAt))
+  }
 
   if (app.state === 'needs_input' || isWaiting(entry, record, isFresh) || (isFresh && isBlockedTurn(turn))) {
     return shown('waiting')
@@ -1073,6 +1083,8 @@ const toRow = (
     hostSessionId,
     link: app?.link ?? null,
     parentId: app?.parentId ?? null,
+    // The app lists sessions that are not on the board too: an idle parent still has a title.
+    parentTitle: input.app?.find(one => one.sessionId === app?.parentId)?.title ?? null,
     name: app?.name ?? null,
     hasMod: record !== null,
     recent: turn?.recent.map(r => r.label).reverse() ?? [],
@@ -1207,12 +1219,13 @@ export const nestRows = (rows: readonly BoardRow[]): BoardRow[] => {
  * The pane's three sections: who needs you (waiting or failed), what is
  * working (stuck and offline included), what finished. A project's sessions
  * sit together, the finished ones latest first, and a session follows the
- * one it sits under when both are in a section.
+ * one it sits under when both are in a section. The session the pane belongs
+ * to is never among those that need you: the person is looking at it.
  */
 export type Sections = { urgent: BoardRow[]; working: BoardRow[]; done: BoardRow[] }
 
 export const sectionsOf = (rows: readonly BoardRow[]): Sections => ({
-  urgent: nestRows(rows.filter(r => needsYou(r.state)).sort(byProject)),
+  urgent: nestRows(rows.filter(r => needsYou(r.state) && !r.isSelf).sort(byProject)),
   working: nestRows(rows.filter(r => r.state === 'running' || r.state === 'stuck' || r.state === 'offline').sort(byProject)),
   done: nestRows(
     rows.filter(r => r.state === 'done').sort((a, b) => (a.sinceMin ?? 0) - (b.sinceMin ?? 0) || byProject(a, b)),
@@ -1299,12 +1312,13 @@ export const ICONS: Record<RowState, string> = {
 
 /**
  * The status line: `🔴1 ❌1 🟡2 ⚠️1 🟢1`; undefined when the board is empty.
- * Finished sessions count once, read or not.
+ * Finished sessions count once, read or not. This session waiting or failed
+ * is not counted, as the pane does not list it.
  */
 export const statusLine = (rows: readonly BoardRow[]): string | undefined => {
   const states: RowState[] = ['waiting', 'failed', 'running', 'stuck', 'done', 'offline']
   const parts = states.flatMap(s => {
-    const n = rows.filter(r => r.state === s).length
+    const n = rows.filter(r => r.state === s && !(needsYou(s) && r.isSelf)).length
     return n === 0 ? [] : [`${ICONS[s]}${n}`]
   })
   return parts.length === 0 ? undefined : parts.join(' ')
@@ -1509,16 +1523,22 @@ const fitList = (parts: readonly string[], cols: number, shrink: number): string
   })
 }
 
+/** Cells the hover line gives the title of a parent that is not shown, and a branch, at most. */
+export const PARENT_CELLS = 24
+export const HOVER_BRANCH_CELLS = 24
+
 /**
  * What shows when the pointer is on a row: branch, how long a finished turn
- * took, lines changed, and last (the line is cut there) how a finished turn
- * summed itself up.
+ * took, lines changed, the session it sits under when that one is not drawn
+ * above it (`parent`, its title), and last (the line is cut there) how a
+ * finished turn summed itself up.
  */
-export const hoverText = (row: BoardRow, s: Strings): string | null => {
+export const hoverText = (row: BoardRow, s: Strings, parent: string | null = null): string | null => {
   const parts = [
-    ...(row.branch === null ? [] : [row.branch]),
+    ...(row.branch === null ? [] : [fit(row.branch, HOVER_BRANCH_CELLS)]),
     ...(row.state === 'done' && row.elapsedMin !== null ? [s.took(s.minutes(row.elapsedMin))] : []),
     ...(row.added > 0 || row.removed > 0 ? [`+${row.added} −${row.removed}`] : []),
+    ...(parent === null || parent === '' ? [] : [s.under(fit(parent, PARENT_CELLS))]),
     ...(row.state === 'done' && row.recap !== null ? [row.recap] : []),
   ]
   return parts.length === 0 ? null : parts.join(' · ')
@@ -1597,16 +1617,30 @@ export const PHASE_BAR_HEIGHT = 6
 /** Lit steps take the state's color: amber working, orange stuck, red waiting. */
 const BAR_COLORS = { running: '#EF9F27', stuck: '#D85A30', waiting: '#E24B4A', track: '#8F8B8340' }
 
-/** A bar as a picture: rounded steps across a fixed width, the lit ones in the state's color. */
+/** Steps the bar picture draws apart at most: more would be slivers, so a longer list is one bar lit by its share. */
+export const BAR_PICTURE_STEPS = 5
+
+/**
+ * A bar as a picture across a fixed width, lit in the state's color: rounded
+ * steps, or for a task list past BAR_PICTURE_STEPS items one bar lit as far
+ * as the list got.
+ */
 const svgOf = (bar: PhaseBar, row: BoardRow): string => {
   const lit = row.state === 'waiting' ? BAR_COLORS.waiting : row.state === 'stuck' ? BAR_COLORS.stuck : BAR_COLORS.running
   const cells = bar.filled.length + bar.empty.length
-  const gap = 2
-  const w = (PHASE_BAR_WIDTH - gap * (cells - 1)) / cells
-  const steps = Array.from({ length: cells }, (_, i) => {
-    const fill = i < bar.filled.length ? lit : BAR_COLORS.track
-    return `<rect x="${i * (w + gap)}" y="0" width="${w}" height="${PHASE_BAR_HEIGHT}" rx="2" fill="${fill}"/>`
-  })
+  const rect = (x: number, width: number, fill: string): string =>
+    `<rect x="${x}" y="0" width="${width}" height="${PHASE_BAR_HEIGHT}" rx="2" fill="${fill}"/>`
+  let steps: string[]
+  if (row.planTotal > BAR_PICTURE_STEPS) {
+    const share = Math.min(1, Math.max(0, row.planAt / row.planTotal))
+    // Enough to see once work began; whole only at the last item.
+    const width = share <= 0 ? 0 : share >= 1 ? PHASE_BAR_WIDTH : Math.min(PHASE_BAR_WIDTH - 4, Math.max(4, Math.round(share * PHASE_BAR_WIDTH)))
+    steps = [rect(0, PHASE_BAR_WIDTH, BAR_COLORS.track), ...(width > 0 ? [rect(0, width, lit)] : [])]
+  } else {
+    const gap = 2
+    const w = (PHASE_BAR_WIDTH - gap * (cells - 1)) / cells
+    steps = Array.from({ length: cells }, (_, i) => rect(i * (w + gap), w, i < bar.filled.length ? lit : BAR_COLORS.track))
+  }
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${PHASE_BAR_WIDTH}" height="${PHASE_BAR_HEIGHT}" viewBox="0 0 ${PHASE_BAR_WIDTH} ${PHASE_BAR_HEIGHT}">${steps.join('')}</svg>`
 }
 
@@ -1633,21 +1667,28 @@ export const BAR_CELLS = 6
  */
 export type Progress = { text: string; barCells: number; step?: string; tail?: string }
 
-export const progressOf = (row: BoardRow, s: Strings, hasPicture: boolean): Progress => {
+/** A row's progress in the pieces a line cuts apart: what never gives way, the step, the agents. */
+const progressParts = (
+  row: BoardRow,
+  s: Strings,
+  hasPicture: boolean,
+): { head: string; step: string; tail: string; barCells: number; hasPlan: boolean } => {
   const bar = barOf(row)
   const barCells = bar === null ? 0 : hasPicture ? BAR_CELLS : bar.filled.length + bar.empty.length
   const lead = bar === null ? '' : ' '
   const agents = agentsText(row, s)
+  const tail = agents === null ? '' : ` · ${agents}`
   if (row.planTotal > 0) {
-    return {
-      text: `${lead}${row.planAt}/${row.planTotal}`,
-      barCells,
-      step: row.planStep === null ? '' : ` ${row.planStep}`,
-      tail: agents === null ? '' : ` · ${agents}`,
-    }
+    const step = row.planStep === null ? '' : ` ${row.planStep}`
+    return { head: `${lead}${row.planAt}/${row.planTotal}`, step, tail, barCells, hasPlan: true }
   }
   const phase = row.phase === null ? s.running : s.steps[row.phase]
-  return { text: `${lead}${phase}${agents === null ? '' : ` · ${agents}`}`, barCells }
+  return { head: `${lead}${phase}`, step: '', tail, barCells, hasPlan: false }
+}
+
+export const progressOf = (row: BoardRow, s: Strings, hasPicture: boolean): Progress => {
+  const { head, step, tail, barCells, hasPlan } = progressParts(row, s, hasPicture)
+  return hasPlan ? { text: head, barCells, step, tail } : { text: `${head}${tail}`, barCells }
 }
 
 /** A row's progress as one string. */
@@ -1662,4 +1703,184 @@ export const actionText = (row: BoardRow, s: Strings): string | null => {
   if (row.isAgentAction) return s.agentAction(row.action)
   if (row.state === 'stuck' || row.actionMin === null) return row.action
   return s.actionAt(row.action, row.actionMin === 0 ? s.justNow : s.ago(s.minutes(row.actionMin)))
+}
+
+// ---- Laying out the pane's rows
+
+/** Cells one level of nesting moves a row to the right, and the levels drawn at most: a deeper row stays at the last. */
+export const INDENT_CELLS = 2
+export const MAX_INDENT_LEVELS = 2
+/** Drawn dim before the title of a row that sits under the one above it. */
+export const GUIDE = '└'
+
+/** A row of a section with how deep it sits under the rows above it, and the cells that moves it. */
+export type Placed = { row: BoardRow; depth: number; indent: number }
+
+/**
+ * A section's rows, in `nestRows` order, with their depth: one more than the
+ * session a row sits under, where that session is drawn above it in the same
+ * section, else none. The indent stops growing at MAX_INDENT_LEVELS.
+ */
+export const placeRows = (rows: readonly BoardRow[]): Placed[] => {
+  const depthOf = new Map<string, number>()
+  return rows.map(row => {
+    const above = row.parentId === null || row.parentId === row.hostSessionId ? undefined : depthOf.get(row.parentId)
+    const depth = above === undefined ? 0 : above + 1
+    if (row.hostSessionId !== null) depthOf.set(row.hostSessionId, depth)
+    return { row, depth, indent: Math.min(depth, MAX_INDENT_LEVELS) * INDENT_CELLS }
+  })
+}
+
+/** A section's rows in groups: each row at the left edge with the rows under it. */
+export const groupsOf = (rows: readonly BoardRow[]): Placed[][] => {
+  const groups: Placed[][] = []
+  for (const placed of placeRows(rows)) {
+    const last = groups.at(-1)
+    if (placed.depth === 0 || last === undefined) groups.push([placed])
+    else last.push(placed)
+  }
+  return groups
+}
+
+/**
+ * The title of the session a row sits under, when that session is not drawn
+ * above it (it is in another section, or not on the board); null when it is,
+ * when the row sits under none, or when the app did not list it.
+ */
+export const unseenParent = ({ row, depth }: Placed): string | null =>
+  depth > 0 || row.parentId === null || row.parentId === row.hostSessionId ? null : (row.parentTitle ?? null)
+
+const SEP = ' · '
+/** Cells a project name keeps at the least, and a branch before it is left out. */
+const PROJECT_MIN = 6
+const BRANCH_MIN = 6
+/** Cells a branch is sure of while a step text or a question wants the room. */
+const BRANCH_KEEP = 12
+/** A step text or a hover line's rest cut shorter than this says nothing: it is left out. */
+const STUB_CELLS = 6
+
+/**
+ * What follows a row's project: its branch, shown where the project has more
+ * than one session, and its marks (`here`, `terminal`, `unread`), each led by
+ * its separator.
+ */
+export type Tags = { branch: string | null; marks: string }
+
+/**
+ * Where a row is, cut to `cols`: the project, then its tags. The branch
+ * gives way first, cut and then left out; only then is the project name
+ * shortened. The marks are cut last.
+ */
+export const placeOf = (project: string, tags: Tags, cols: number): { project: string; tags: string } => {
+  const branch = tags.branch ?? ''
+  const room = cols - textWidth(project) - textWidth(tags.marks) - textWidth(SEP)
+  const shown = branch === '' || room < Math.min(textWidth(branch), BRANCH_MIN) ? '' : fit(branch, room)
+  const [shownProject, shownTags] = fitParts([project, `${shown === '' ? '' : SEP}${shown}${tags.marks}`], Math.max(0, cols), 0)
+  return { project: shownProject, tags: shownTags }
+}
+
+/** Cells a row's place wants while something after it asks for room too: the project whole, the branch in part. */
+const placeWidth = (project: string, tags: Tags): number =>
+  textWidth(project) +
+  textWidth(tags.marks) +
+  (tags.branch === null || tags.branch === '' ? 0 : textWidth(SEP) + Math.min(textWidth(tags.branch), BRANCH_KEEP))
+
+/** `text` cut to `room`, or nothing where only a stub of it would be left. */
+const fitOrDrop = (text: string, room: number): string => (room >= Math.min(textWidth(text), STUB_CELLS) ? fit(text, room) : '')
+
+/**
+ * A working row's second line, cut to `cols` cells with the bar: the project,
+ * its tags, then after the bar `2/5`, the step and the agents (`detail`).
+ * The step text gives way first, down to nothing; then the branch; then the
+ * project name, to a few cells; then the agents go. The bar and the count
+ * (or the phase) are never cut.
+ */
+export type WorkingLine = { project: string; tags: string; sep: string; detail: string; barCells: number }
+
+export const workingLine = (row: BoardRow, s: Strings, tags: Tags, cols: number, hasPicture: boolean): WorkingLine => {
+  const parts = progressParts(row, s, hasPicture)
+  const room = Math.max(0, cols - parts.barCells)
+  const head = textWidth(parts.head)
+  const sep = textWidth(SEP)
+  const tail = head + textWidth(parts.tail) + Math.min(textWidth(row.project), PROJECT_MIN) + sep <= room ? parts.tail : ''
+  const step = fitOrDrop(parts.step, room - head - textWidth(tail) - sep - placeWidth(row.project, tags))
+  const detail = `${parts.head}${step}${tail}`
+  const left = Math.max(0, room - textWidth(detail))
+  const place = placeOf(row.project, tags, left - sep)
+  const [shownSep] = fitParts([SEP], Math.max(0, left - textWidth(place.project + place.tags)))
+  return { ...place, sep: shownSep, detail, barCells: parts.barCells }
+}
+
+/**
+ * A row that needs you, its lines under the title cut to `cols`: where it
+ * is, and on a line of its own why it needs you.
+ */
+export const urgentLine = (
+  row: BoardRow,
+  s: Strings,
+  tags: Tags,
+  cols: number,
+): { project: string; tags: string; reason: string } => ({
+  ...placeOf(row.project, tags, cols),
+  reason: fit(urgentText(row, s), Math.max(0, cols)),
+})
+
+/**
+ * A finished row's second line, cut to `cols`: where it is, then the question
+ * its turn left. The question gives way first, then the branch, then the project.
+ */
+export const doneLine = (row: BoardRow, tags: Tags, cols: number): { place: string; ask: string } => {
+  const ask = row.ask === null ? '' : fitOrDrop(`${SEP}${row.ask}`, cols - placeWidth(row.project, tags))
+  const place = placeOf(row.project, tags, cols - textWidth(ask))
+  return { place: place.project + place.tags, ask }
+}
+
+/**
+ * The line shown while the pointer is on a row, cut to `cols`: the four
+ * phases for a row whose bar is theirs (a task list's own bar already says
+ * how far it got), left out where they do not fit, then `hoverText`. Null
+ * when there is nothing to show.
+ */
+export type HoverLine = { hasSteps: boolean; text: string }
+
+export const hoverLine = (row: BoardRow, s: Strings, cols: number, parent: string | null = null): HoverLine | null => {
+  const text = hoverText(row, s, parent)
+  const stepsWidth = textWidth(PHASES.map(p => s.steps[p]).join(' › '))
+  const hasSteps = row.phase !== null && row.state !== 'done' && row.planTotal === 0 && stepsWidth <= cols
+  if (text === null) return hasSteps ? { hasSteps, text: '' } : null
+  if (!hasSteps) return { hasSteps, text: fit(text, Math.max(0, cols)) }
+  const room = cols - stepsWidth
+  return { hasSteps, text: room < STUB_CELLS ? '' : fit(`${SEP}${text}`, room) }
+}
+
+/** Lines the hover gives a row's running subagents at most. */
+export const AGENT_LINES = 3
+
+/**
+ * A row's subagents still running, one line each for the hover, cut to
+ * `cols`: one the main loop started, then those it started in turn, a step
+ * (`indent` cells) to the right. Past `max` lines the last one ends in how
+ * many more there are (`+2`).
+ */
+export const agentLines = (row: BoardRow, cols: number, max = AGENT_LINES): { text: string; indent: number }[] => {
+  const running = (row.agents ?? []).filter(a => !a.isDone && (a.label || a.description) !== '')
+  const ids = new Set(running.map(a => a.id))
+  const isTop = (a: (typeof running)[number]): boolean => a.parentId === null || a.parentId === a.id || !ids.has(a.parentId)
+  const ordered: { label: string; indent: number }[] = []
+  const placed = new Set<string>()
+  const place = (a: (typeof running)[number], indent: number): void => {
+    if (placed.has(a.id)) return
+    placed.add(a.id)
+    ordered.push({ label: a.label || a.description, indent })
+    running.filter(b => b.parentId === a.id).forEach(b => place(b, INDENT_CELLS))
+  }
+  running.filter(isTop).forEach(a => place(a, 0))
+  // Agents that name each other have no top among them: they keep their order.
+  running.forEach(a => place(a, 0))
+  const shown = ordered.slice(0, Math.max(1, max))
+  const more = ordered.length - shown.length
+  return shown.map(({ label, indent }, i) => {
+    const suffix = more > 0 && i === shown.length - 1 ? ` +${more}` : ''
+    return { text: `${fit(label, Math.max(0, cols - indent - textWidth(suffix)))}${suffix}`, indent }
+  })
 }

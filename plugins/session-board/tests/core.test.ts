@@ -1300,8 +1300,19 @@ describe('the session says what it is doing', () => {
     const app: AppSession = { sessionId: 'local_abc', title: 'x', cwd: '', pid: 1, live: true, isArchived: false, state: 'needs_input', lastActivityAt: T0, link: null, name: null, parentId: null }
     const at = { now: T0 + 6 * SECOND, stuckMs: STUCK, dismissedAt: 0 }
     expect(appStateOf(app, null, answered, { ...at, appAt: T0 + 4 * SECOND })?.state).toBe('running')
-    // Asked after it, with nothing newer on file, the app's word stands.
-    expect(appStateOf(app, null, answered, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('waiting')
+    // Nor does one asked after it: the app's mark is wider than a wait, and this record knows its own state.
+    expect(appStateOf(app, null, answered, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('running')
+    // A turn that ended on a plain question leaves the mark set: finished, not waiting.
+    const ended = withEngineState({ ...answered, turn: turn({ toolCount: 2, endedAt: T0 + 5 * SECOND }) }, 'idle', null, null, T0 + 5 * SECOND)
+    expect(appStateOf(app, null, ended, { ...at, appAt: T0 + 6 * SECOND })).toEqual({ state: 'done', isUnread: false })
+    // Blocked, or a dialog open now: the record says so itself.
+    const blocked = { ...ended, turn: turn({ toolCount: 2, endedAt: T0 + 5 * SECOND, wrap: { recap: 'x', ask: 'Which?', actions: [], isBlocked: true, at: T0 } }) }
+    expect(appStateOf(app, null, blocked, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('waiting')
+    expect(appStateOf(app, null, waiting, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('waiting')
+    // A record from before the engine's state was kept still takes the mark, and so does a session without the mod.
+    const { state: _, ...older } = ended
+    expect(appStateOf(app, null, older, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('waiting')
+    expect(appStateOf(app, null, null, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('waiting')
   })
 
   test('idle well after a running turn went quiet means its end was missed', () => {

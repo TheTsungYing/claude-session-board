@@ -1,6 +1,8 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
+import { BAR_CELLS, GUIDE, INDENT_CELLS, textWidth } from '../hooks/core'
+
 const T0 = 1_700_000_000_000
 const SECOND = 1000
 const HOME = 'C:/Users/me'
@@ -388,9 +390,11 @@ test('session.state turns waiting on and off, with the tool the dialog asks abou
   await clock.advance(5 * SECOND)
   expect(written(files).waiting?.tool).toBe('Bash')
   expect(written(files).waiting?.reason).toBe('permission prompt')
-  expect(status.at(-1)).toBe('🔴1')
+  // The session on screen is not told that it needs you: neither the status line nor the pane lists it.
+  expect(status.at(-1)).toBe(undefined)
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ text: 'waiting for approval: Bash' })).not.toBe(undefined)
+  expect(await ui.find({ text: 'Needs you' })).toBe(undefined)
+  expect(await ui.find({ text: 'waiting for approval: Bash' })).toBe(undefined)
   await ui.unmount()
 
   await $.session.state({ status: 'busy' })
@@ -404,9 +408,8 @@ test('session.state turns waiting on and off, with the tool the dialog asks abou
   await $.session.state({ status: 'waiting', waitingFor: 'goal proposal' })
   await clock.advance(5 * SECOND)
   expect(written(files).waiting?.tool).toBe(null)
-  const again = await $.ui.mount(PANE)
-  expect(await again.find({ text: 'waiting for you to confirm the goal' })).not.toBe(undefined)
-  await again.unmount()
+  expect(written(files).waiting?.reason).toBe('goal proposal')
+  expect(status.at(-1)).toBe(undefined)
 })
 
 test('a turn that closes blocked needs you; a question that does not block stays with the finished', async ($, on) => {
@@ -464,7 +467,9 @@ test('a turn that closes blocked needs you; a question that does not block stays
   expect(status.at(-1)).toBe('🔴1')
   expect(toasts).toEqual(['“Offer form” Which currency should the total use?'])
   ui = await $.ui.mount(PANE)
-  expect(await ui.find({ text: 'Which currency should the total use?' })).not.toBe(undefined)
+  // Where it is on one line, the question on the next, alone.
+  expect((await ui.find({ type: 'Text', text: /^Which currency/ }))?.text).toBe('Which currency should the total use?')
+  expect((await ui.find({ type: 'Text', text: /^Which currency/ }))?.props.color).toBe('error')
   expect(await ui.find({ key: 'go-cc-other' })).not.toBe(undefined)
   await ui.unmount()
 
@@ -475,7 +480,12 @@ test('a turn that closes blocked needs you; a question that does not block stays
   await $.turn.complete({ turnId: 't1', reason: 'answer' } as never)
   await clock.advance(5 * SECOND)
   expect(written(files).turn?.wrap).toEqual({ recap: 'Rounding fixed.', ask: 'Round half up or half even?', actions: ['Half up'], isBlocked: true, at: T0 + 10 * SECOND } as never)
-  expect(status.at(-1)).toBe('🔴2')
+  // Blocked itself, this session is not counted or listed: the other one still is.
+  expect(status.at(-1)).toBe('🔴1')
+  ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: 'Round half up or half even?' })).toBe(undefined)
+  expect(await ui.find({ key: 'card-cc-other' })).not.toBe(undefined)
+  await ui.unmount()
   await $.turn.start({ turnId: 't2', text: 'Half up' })
   await clock.advance(5 * SECOND)
   expect(written(files).turn?.wrap ?? null).toBe(null)
@@ -872,4 +882,240 @@ test('the sessions files take over when the shared list is stale and the app can
   expect(status.at(-1)).toBe('🟡1')
   // Nothing learned, nothing written.
   expect(files.get(SHARED)?.text).toBe(text)
+})
+
+/** An element of a mounted drawing: `find` describes the one it found, and holds those inside it as plain data. */
+type Drawn = { type: string; key?: string; props: Record<string, unknown>; hover?: unknown; text: string; children: unknown[] }
+
+/** What an element shows: its strings in document order, and a Button's label. */
+const shownText = (node: unknown): string => {
+  if (typeof node === 'string') return node
+  if (typeof node !== 'object' || node === null) return ''
+  const { props, children } = node as { props?: Record<string, unknown>; children?: unknown[] }
+  const label = typeof props?.label === 'string' ? props.label : ''
+  return label + (children ?? []).map(shownText).join('')
+}
+
+/** The elements straight inside one, each with its key, props and text made plain. */
+const childrenOf = (el: Drawn | undefined): Drawn[] =>
+  (el?.children ?? []).flatMap((child): Drawn[] => {
+    if (typeof child !== 'object' || child === null) return []
+    const raw = child as { type: string; props?: Record<string, unknown>; hover?: unknown; children?: unknown[] }
+    const props = raw.props ?? {}
+    return [
+      {
+        type: raw.type,
+        key: typeof props.key === 'string' ? props.key : undefined,
+        props,
+        hover: raw.hover,
+        text: shownText(raw),
+        children: raw.children ?? [],
+      },
+    ]
+  })
+
+/** A row's first line and the Box that holds the lines under it. */
+const linesOf = (card: Drawn | undefined) => {
+  const [first, rest] = childrenOf(card)
+  return { first: childrenOf(first), rest }
+}
+
+/** The pane at `bodyColumns` columns. */
+const paneAt = (bodyColumns: number) => ({ ...PANE, props: { ...PANE.props, bodyColumns } })
+
+test('a child session is drawn indented under its parent, the right edge left where it was', async ($, on) => {
+  const { clock, app } = world(on)
+  app.self = SELF
+  app.list = [
+    listed('p', { title: 'Plan the refresh', state: 'needs_input' }),
+    listed('c', { title: 'Batch one', state: 'needs_input', nestedUnder: 'local_p' }),
+    listed('g', { title: 'Batch one tests', state: 'needs_input', startedBy: 'local_c' }),
+    listed('gg', { title: 'Deeper still', state: 'needs_input', nestedUnder: 'local_g' }),
+    listed('o', { title: 'Other', state: 'needs_input' }),
+  ]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  // One group for the parent and all under it, one for the row beside them.
+  const group = (await ui.find({ key: 'group-local_p' })) as Drawn | undefined
+  expect(childrenOf(group).map(c => c.key)).toEqual(['card-local_p', 'card-local_c', 'card-local_g', 'card-local_gg'])
+  expect(childrenOf((await ui.find({ key: 'group-local_o' })) as Drawn | undefined).map(c => c.key)).toEqual(['card-local_o'])
+
+  const shape = async (id: string) => {
+    const card = (await ui.find({ key: `card-local_${id}` })) as Drawn | undefined
+    const { first, rest } = linesOf(card)
+    return {
+      left: card?.props.paddingLeft,
+      rest: rest?.props.paddingLeft,
+      guide: first[0]?.props.width === INDENT_CELLS ? first[0].text : null,
+      // The spacer, then Go: the last two of the first line whatever the indent.
+      tail: first.slice(-2).map(c => (c.type === 'Button' ? c.key : c.props.flexGrow)),
+      width: textWidth(first.filter(c => c.type === 'Text').map(c => c.text).join('')),
+      second: textWidth(childrenOf(rest)[0]?.text ?? ''),
+    }
+  }
+  const [p, c, g, gg] = [await shape('p'), await shape('c'), await shape('g'), await shape('gg')]
+  expect([p.left, p.rest, p.guide]).toEqual([0, 0, null])
+  expect([c.left, c.rest, c.guide]).toEqual([0, INDENT_CELLS, GUIDE])
+  expect([g.left, g.rest, g.guide]).toEqual([INDENT_CELLS, INDENT_CELLS, GUIDE])
+  // Past two levels the indent grows no more.
+  expect([gg.left, gg.rest, gg.guide]).toEqual([INDENT_CELLS, INDENT_CELLS, GUIDE])
+  expect([p.tail, c.tail, g.tail]).toEqual([[1, 'go-local_p'], [1, 'go-local_c'], [1, 'go-local_g']])
+  // Every line is cut to the cells its indent leaves.
+  for (const [row, indent] of [[p, 0], [c, 2], [g, 4], [gg, 4]] as const) {
+    expect(row.second <= 53 - indent).toBe(true)
+  }
+  await ui.unmount()
+})
+
+test('finished and working children nest too, and a child apart from its parent names it on hover', async ($, on) => {
+  const { clock, app } = world(on)
+  app.self = SELF
+  app.list = [
+    listed('p', { title: 'Plan the refresh', state: 'unread' }),
+    listed('c', { title: 'Batch one', state: 'unread', nestedUnder: 'local_p' }),
+    // Working while its parent is finished: at the left edge of its own section.
+    listed('w', { title: 'Batch two', state: 'working', nestedUnder: 'local_p' }),
+    listed('x', { title: 'Batch two tests', state: 'working', nestedUnder: 'local_w' }),
+    // Its parent is idle, so not on the board, but the app lists it.
+    listed('idle', { title: 'Tidy the docs', state: 'idle' }),
+    listed('y', { title: 'Fix the links', state: 'working', nestedUnder: 'local_idle' }),
+    // Its parent is nowhere.
+    listed('z', { title: 'Orphan', state: 'working', nestedUnder: 'local_gone' }),
+  ]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  await ui.press({ key: 'done-toggle' })
+  const left = async (key: string) => {
+    const card = (await ui.find({ key })) as Drawn | undefined
+    return [card?.props.paddingLeft, linesOf(card).rest?.props.paddingLeft]
+  }
+  expect(await left('done-local_p')).toEqual([0, 0])
+  expect(await left('done-local_c')).toEqual([0, INDENT_CELLS])
+  expect(await left('card-local_w')).toEqual([0, 0])
+  expect(await left('card-local_x')).toEqual([0, INDENT_CELLS])
+  expect(await left('card-local_y')).toEqual([0, 0])
+
+  // The finished row keeps its time at the right edge under the indent.
+  const done = linesOf((await ui.find({ key: 'done-local_c' })) as Drawn | undefined).first
+  expect(done.at(-1)?.text).toBe('just now')
+  expect(done.at(-3)?.props.flexGrow).toBe(1)
+
+  const hoverOf = async (key: string) => {
+    const rest = childrenOf(linesOf((await ui.find({ key })) as Drawn | undefined).rest)
+    return rest.filter(c => c.props.display === 'none').map(c => c.text)
+  }
+  expect(await hoverOf('card-local_w')).toEqual(['under Plan the refresh'])
+  expect(await hoverOf('card-local_y')).toEqual(['under Tidy the docs'])
+  // Drawn under its parent: the indent says it. Parent unknown: nothing to say.
+  expect(await hoverOf('card-local_x')).toEqual([])
+  expect(await hoverOf('card-local_z')).toEqual([])
+  expect(await hoverOf('done-local_c')).toEqual([])
+  await ui.unmount()
+})
+
+test('a row lists its running subagents while the pointer is on it, on desktop alone', async ($, on) => {
+  const { clock, agents, session } = world(on)
+  session(1, { sessionId: 'self', name: 'Here', status: 'busy', statusUpdatedAt: T0 })
+  on('tool.call', async () => ({ result: { agentId: 'a1' } }) as never)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Review the order flow' })
+  await $.tool.call({ tool: 'Agent', description: 'Review the backend', prompt: 'x' } as never)
+  agents.list = [
+    agent('a1'),
+    agent('a2', { parentId: 'a1', label: 'Reading the tests' }),
+    agent('a3', { label: 'Review the frontend', status: 'completed' }),
+    agent('a4', { label: 'Check the migrations' }),
+    agent('a5', { label: 'Check the docs' }),
+  ]
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  // At rest the second line counts them; the list is the hover's.
+  expect(await ui.find({ text: / · agents 1\/4$/ })).not.toBe(undefined)
+  const lines = [0, 1, 2, 3].map(i => ui.find({ key: `agent-self-${i}` }))
+  const found = (await Promise.all(lines)) as (Drawn | undefined)[]
+  expect(found.map(l => (l === undefined ? null : [l.text, l.props.paddingLeft]))).toEqual([
+    ['Review the backend', 0],
+    ['Reading the tests', INDENT_CELLS],
+    ['Check the migrations +1', 0],
+    null,
+  ])
+  const rest = childrenOf(linesOf((await ui.find({ key: 'card-self' })) as Drawn | undefined).rest)
+  expect(rest.at(-1)?.props.display).toBe('none')
+  expect(rest.at(-1)?.hover).toEqual({ display: 'flex' })
+  await ui.unmount()
+
+  const terminal = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
+  expect(await terminal.find({ key: 'agent-self-0' })).toBe(undefined)
+  expect(await terminal.find({ key: 'card-self' })).not.toBe(undefined)
+  await terminal.unmount()
+})
+
+test('the detailed band cuts each line to its cells, whatever order the board nests its rows in', async ($, on) => {
+  const { clock, app, files } = world(on, { settings: { band: 'always', bandDetail: 'detailed' } })
+  app.self = SELF
+  app.list = [
+    listed('p', { title: 'Refresh the session board for the new release', state: 'working' }),
+    listed('c', { title: 'Alpha batch', state: 'working', nestedUnder: 'local_p' }),
+    listed('n', { title: 'Needs an answer about the currency of the total', state: 'needs_input', nestedUnder: 'local_c' }),
+  ]
+  // The parent's record: a task list with a long step, and agents.
+  files.set(`${BOARD}/cc-p.json`, {
+    text: JSON.stringify({
+      v: 1,
+      sessionId: 'cc-p',
+      appId: 'local_p',
+      cwd: 'D:/Code/erp',
+      project: 'claude-session-board',
+      branch: null,
+      startedAt: T0,
+      heartbeatAt: T0,
+      endedAt: null,
+      waiting: null,
+      plan: {
+        turnId: 't1',
+        steps: [
+          { content: 'Read the design', status: 'completed' },
+          { content: '把看板的列依階層縮排並確認每一行都不會折行', status: 'in_progress' },
+          { content: 'Run the tests', status: 'pending' },
+        ],
+      },
+      turn: {
+        id: 't1',
+        text: 'Refresh the board',
+        startedAt: T0,
+        endedAt: null,
+        isAborted: false,
+        lastActivityAt: T0,
+        toolCount: 1,
+        phase: 'implement',
+        recent: [{ at: T0, label: 'Edit core.ts' }],
+        agents: [{ id: 'a1', description: 'Review', agentId: 'a1', isDone: false }],
+        added: 0,
+        removed: 0,
+      },
+    }),
+    mtimeMs: T0,
+  })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  for (const bodyColumns of [40, 55, 80]) {
+    const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns } })
+    // Who needs you first, then the working ones by project and title: the band's own order, not the pane's nesting.
+    const rows = ((await ui.findAll({ type: 'Box' })) as Drawn[]).filter(b => b.key?.startsWith('band-row-') === true)
+    expect(rows.map(r => r.key)).toEqual(['band-row-local_n', 'band-row-cc-p', 'band-row-local_c'])
+    for (const row of rows) {
+      const parts = childrenOf(row)
+      const text = parts.filter(c => c.type === 'Text').map(c => c.text).join('')
+      const bar = parts.some(c => c.key?.startsWith('bar-') === true) ? BAR_CELLS : 0
+      const go = parts.some(c => c.type === 'Button') ? 8 : 0
+      expect([row.key, bodyColumns, textWidth(text) + bar + go <= bodyColumns - 2]).toEqual([row.key, bodyColumns, true])
+    }
+    await ui.unmount()
+  }
 })

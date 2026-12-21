@@ -246,6 +246,12 @@ export type BoardRow = {
   link: string | null
   /** The `hostSessionId` of the session this one sits under in the app's sidebar. */
   parentId: string | null
+  /**
+   * The title the app lists that session under, whether or not it is on the
+   * board; null when the app does not list it. Absent in a row drawn from
+   * state an earlier version left.
+   */
+  parentTitle?: string | null
   /** A linked session's short name. */
   name: string | null
   hasMod: boolean
