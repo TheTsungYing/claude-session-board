@@ -95,6 +95,12 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
     self: null,
     calls: [],
   }
+  // The session's subagents, as `$.agent.list()` answers them.
+  const agents: { list: Record<string, unknown>[] } = { list: [] }
+  on('agent.list', async () => ({ value: agents.list as never }))
+  on('session.info', async () => ({ value: {} as never }))
+  on('session.state', async ($, e) => ({ status: e.status }))
+  on('turn.complete', async () => ({ text: '' }))
   on('mcp.call', async ($, e) => {
     app.calls.push(`${e.server}/${e.tool}`)
     if (app.list === null) return { deny: `No MCP server named ${e.server}` }
@@ -176,7 +182,7 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
       mtimeMs: T0 + files.size,
     })
 
-  return { clock, files, status, toasts, opened, ran, renamed, disk, session, app }
+  return { clock, files, status, toasts, opened, ran, renamed, disk, session, app, agents }
 }
 
 test('the board lists other sessions and tells when one waits', async ($, on) => {
@@ -260,25 +266,220 @@ test('stale files go with $.fs.remove, the live record stays', async ($, on) => 
   expect(ran.some(argv => argv.includes('del') || argv.includes('rm'))).toBe(false)
 })
 
-test('a background agent counts as done once its task notice arrives', async ($, on) => {
-  const { clock, files } = world(on)
-  on('tool.call', async () => ({ result: { agentId: 'a98cc228365278041' } }) as never)
+/** This session's record, as its file has it. */
+const written = (files: Map<string, { text: string }>) =>
+  JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as {
+    waiting?: { tool: string | null; reason?: string } | null
+    state?: { status: string }
+    plan?: { steps: { content: string; status: string }[]; turnId: string } | null
+    turn?: {
+      toolCount: number
+      recent: { label: string }[]
+      agents: { id: string; parentId?: string | null; isDone: boolean; label?: string }[]
+      wrap?: { ask: string | null; isBlocked: boolean } | null
+    }
+  }
+
+/** One agent as `$.agent.list()` answers it. */
+const agent = (id: string, fields: Record<string, unknown> = {}) => ({
+  id,
+  type: 'general-purpose',
+  kind: 'local_agent',
+  status: 'running',
+  taskStatus: 'running',
+  label: 'Review the backend',
+  description: 'Review the backend',
+  hasRow: true,
+  ...fields,
+})
+
+test('subagents are read from the agent list, and one still running keeps the turn working', async ($, on) => {
+  const { clock, files, status, agents, session } = world(on)
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  // An earlier turn's agent, still listed: not this turn's.
+  agents.list = [agent('old', { status: 'completed' })]
+  on('tool.call', async () => ({ result: { agentId: 'a1' } }) as never)
   await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
   await $.turn.start({ turnId: 't1', text: 'Review the order flow' })
   await $.tool.call({ tool: 'Agent', description: 'Review the backend', prompt: 'x' } as never)
-  await clock.settle()
+  agents.list = [agent('old', { status: 'completed' }), agent('a1'), agent('a2', { parentId: 'a1', label: 'Reading the tests' })]
+  await clock.advance(5 * SECOND)
 
-  const agents = () =>
-    (JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as { turn?: { agents: { isDone: boolean }[] } }).turn
-      ?.agents
-  expect(agents()?.map(a => a.isDone)).toEqual([false])
+  expect(written(files).turn?.agents.map(a => [a.id, a.parentId ?? null, a.isDone])).toEqual([
+    ['a1', null, false],
+    ['a2', 'a1', false],
+  ])
 
-  const notice = '<task-notification>\n<task-id>a98cc228365278041</task-id>\n<status>completed</status>\n</task-notification>'
-  // The notice wakes the session: a turn that carries the last one on.
-  await $.turn.start({ turnId: 't2', text: notice })
-  // The record is written behind the hook; let that write land.
+  // The main loop's turn ends; the agents work on.
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as never)
+  await clock.advance(5 * SECOND)
+  expect(status.at(-1)).toBe('🟡1')
+
+  agents.list = [agent('a1', { status: 'completed' }), agent('a2', { parentId: 'a1', status: 'completed' })]
+  await clock.advance(5 * SECOND)
+  expect(written(files).turn?.agents.map(a => a.isDone)).toEqual([true, true])
+  expect(status.at(-1)).toBe('🟢1')
+})
+
+test('the task list is kept from update_plan calls, and a refused call changes nothing', async ($, on) => {
+  const { clock, files, session } = world(on)
+  session(1, { sessionId: 'self', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0 })
+  const answers: Record<string, unknown>[] = []
+  on('tool.call', async () => (answers.shift() ?? { result: 'ok' }) as never)
+  const plan = 'mcp__ccd_turn__update_plan'
+  const items = [
+    { content: 'Read the export code', status: 'in_progress' },
+    { content: 'Add the CSV writer', status: 'pending' },
+    { content: 'Run the tests', status: 'pending' },
+  ]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Add the invoice export' })
+
+  answers.push({ result: [{ type: 'text', text: 'Plan shown (3 steps).' }], text: 'Plan shown (3 steps).' })
+  await $.tool.call({ tool: plan, intro: 'Reading first.', scope: 'first_task', items } as never)
+  answers.push({ result: [], text: 'Plan updated: step 2 of 3 is in progress.' })
+  await $.tool.call({ tool: plan, advance: true } as never)
+  // Refused by the engine, and failed: neither moved the list.
+  answers.push({ deny: 'Not now' })
+  await $.tool.call({ tool: plan, advance: true } as never)
+  answers.push({ result: [], text: 'No such step', isError: true })
+  await $.tool.call({ tool: plan, done: [2], start: 3 } as never)
+  await $.tool.call({ tool: 'Read', file_path: 'D:/Code/erp/export.ts' } as never)
+  await clock.advance(5 * SECOND)
+
+  const record = written(files)
+  expect(record.plan?.steps.map(st => st.status)).toEqual(['completed', 'in_progress', 'pending'])
+  expect(record.plan?.turnId).toBe('t1')
+  // The list's own calls are neither work nor the latest action.
+  expect(record.turn?.toolCount).toBe(1)
+  expect(record.turn?.recent.map(r => r.label)).toEqual(['Read export.ts'])
+
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ key: 'bar-self' })).not.toBe(undefined)
+  expect(await ui.find({ text: /^ 2\/3 Add the CSV writer$/ })).not.toBe(undefined)
+  expect(await ui.find({ text: /^Read export\.ts/ })).not.toBe(undefined)
+  await ui.unmount()
+
+  // A new turn that does not touch the list goes back to its phase.
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as never)
+  await $.turn.start({ turnId: 't2', text: 'Now the header row' })
+  await $.tool.call({ tool: 'Edit', file_path: 'D:/Code/erp/export.ts', old_string: 'a', new_string: 'b' } as never)
+  await clock.advance(5 * SECOND)
+  const next = await $.ui.mount(PANE)
+  expect(await next.find({ text: /^ Build$/ })).not.toBe(undefined)
+  expect(await next.find({ text: /2\/3/ })).toBe(undefined)
+  await next.unmount()
+})
+
+test('session.state turns waiting on and off, with the tool the dialog asks about', async ($, on) => {
+  const { clock, files, status, session } = world(on)
+  session(1, { sessionId: 'self', name: 'Here', status: 'busy', statusUpdatedAt: T0 })
+  on('classic.PermissionRequest', async () => ({}) as never)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Fix the rounding' })
+  await $.session.state({ status: 'busy' })
+
+  // The dialog's hook alone does not make the session wait.
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'npm test' } } as never)
   await clock.settle()
-  expect(agents()?.map(a => a.isDone)).toEqual([true])
+  expect(written(files).waiting ?? null).toBe(null)
+
+  await $.session.state({ status: 'waiting', waitingFor: 'permission prompt' })
+  await clock.advance(5 * SECOND)
+  expect(written(files).waiting?.tool).toBe('Bash')
+  expect(written(files).waiting?.reason).toBe('permission prompt')
+  expect(status.at(-1)).toBe('🔴1')
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: 'waiting for approval: Bash' })).not.toBe(undefined)
+  await ui.unmount()
+
+  await $.session.state({ status: 'busy' })
+  await clock.advance(5 * SECOND)
+  expect(written(files).waiting).toBe(null)
+  expect(written(files).state?.status).toBe('busy')
+  expect(status.at(-1)).toBe('🟡1')
+
+  // A wait no permission hook came before: the reason alone.
+  await clock.advance(20 * SECOND)
+  await $.session.state({ status: 'waiting', waitingFor: 'goal proposal' })
+  await clock.advance(5 * SECOND)
+  expect(written(files).waiting?.tool).toBe(null)
+  const again = await $.ui.mount(PANE)
+  expect(await again.find({ text: 'waiting for you to confirm the goal' })).not.toBe(undefined)
+  await again.unmount()
+})
+
+test('a turn that closes blocked needs you; a question that does not block stays with the finished', async ($, on) => {
+  const { clock, files, status, toasts, app } = world(on)
+  app.self = SELF
+  app.list = [listed('other', { title: 'Offer form', state: 'idle' })]
+  // Another session's record: its turn closed on a question that does not block.
+  const other = (wrap: Record<string, unknown>) =>
+    files.set(`${BOARD}/cc-other.json`, {
+      text: JSON.stringify({
+        v: 1,
+        sessionId: 'cc-other',
+        appId: 'local_other',
+        cwd: 'D:/Code/erp',
+        project: 'erp',
+        branch: null,
+        startedAt: T0,
+        heartbeatAt: T0 + 60 * SECOND,
+        endedAt: null,
+        waiting: null,
+        state: { status: 'idle', since: T0 + SECOND },
+        turn: {
+          id: 't1',
+          text: 'Add the offer form',
+          startedAt: T0,
+          endedAt: T0 + SECOND,
+          isAborted: false,
+          lastActivityAt: T0 + SECOND,
+          toolCount: 3,
+          phase: 'implement',
+          recent: [],
+          agents: [],
+          added: 0,
+          removed: 0,
+          wrap: { recap: 'The form is in. Nothing is committed.', actions: [], at: T0 + SECOND, ...wrap },
+        },
+      }),
+      mtimeMs: T0 + files.size,
+    })
+  other({ ask: 'Commit it?', isBlocked: false })
+  on('tool.call', async () => ({ result: [], text: 'Shown in the next-step box.' }) as never)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(status.at(-1)).toBe('🟢1')
+  let ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'done-toggle' })
+  expect(await ui.find({ text: 'erp · Commit it?' })).not.toBe(undefined)
+  expect(await ui.find({ text: 'Needs you' })).toBe(undefined)
+  await ui.unmount()
+
+  // The same session, blocked on its question: it needs you, and says so once.
+  other({ ask: 'Which currency should the total use?', isBlocked: true })
+  await clock.advance(5 * SECOND)
+  expect(status.at(-1)).toBe('🔴1')
+  expect(toasts).toEqual(['“Offer form” Which currency should the total use?'])
+  ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: 'Which currency should the total use?' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'go-cc-other' })).not.toBe(undefined)
+  await ui.unmount()
+
+  // This session's own wrap-up reaches its record, and clears with its next turn.
+  await $.turn.start({ turnId: 't1', text: 'Fix the rounding' })
+  await $.tool.call({ tool: 'Edit', file_path: 'D:/Code/erp/a.ts', old_string: 'a', new_string: 'b' } as never)
+  await $.tool.call({ tool: 'mcp__ccd_turn__wrap_up', recap: 'Rounding fixed.', ask: 'Round half up or half even?', actions: [{ label: 'Half up' }], blocked: true } as never)
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as never)
+  await clock.advance(5 * SECOND)
+  expect(written(files).turn?.wrap).toEqual({ recap: 'Rounding fixed.', ask: 'Round half up or half even?', actions: ['Half up'], isBlocked: true, at: T0 + 10 * SECOND } as never)
+  expect(status.at(-1)).toBe('🔴2')
+  await $.turn.start({ turnId: 't2', text: 'Half up' })
+  await clock.advance(5 * SECOND)
+  expect(written(files).turn?.wrap ?? null).toBe(null)
+  expect(status.at(-1)).toBe('🔴1 🟡1')
 })
 
 test('/board opens the pane and /board lang switches the language', async ($, on) => {

@@ -13,6 +13,7 @@ import {
   BAND_MODES,
   DISMISSED_FILE,
   HEARTBEAT_MS,
+  LAG_MS,
   MINUTE,
   PHASES,
   PHASE_BAR_HEIGHT,
@@ -22,18 +23,22 @@ import {
   SELF_POLL_MS,
   LANGUAGES,
   actionText,
+  agentIdsOf,
   appSessionsOf,
   appText,
   bandOf,
   bandRows,
+  barOf,
+  barSvg,
   buildBoard,
   assignColors,
   colorsOf,
+  continuesTurn,
   countsText,
-  endedTaskIds,
   fit,
   fitParts,
   hoverText,
+  isReportTool,
   isSharedFresh,
   jitterOf,
   joinPath,
@@ -41,6 +46,7 @@ import {
   metaText,
   newRecord,
   PROJECT_COLORS,
+  parseAgents,
   parseAppSession,
   parseAppSessions,
   parseBoardArgs,
@@ -51,9 +57,9 @@ import {
   parseSessionEntry,
   parseSettings,
   parseSharedApp,
-  phaseBar,
-  phaseBarSvg,
+  planChangeOf,
   progressOf,
+  progressText,
   projectFromGitDir,
   projectOf,
   readConfig,
@@ -61,7 +67,6 @@ import {
   sectionsOf,
   sharedAppText,
   sharedProjects,
-  startTurn,
   staleFiles,
   statesOf,
   statusLine,
@@ -73,13 +78,17 @@ import {
   unreadCount,
   urgentText,
   waitingText,
-  withAgentCall,
-  withAgentDone,
-  withAgentId,
+  withAgents,
+  withEngineState,
   withLines,
+  withPlanChange,
   withSetting,
   withToolStart,
+  withTurnStart,
+  withWrap,
+  wrapOf,
 } from './core'
+import type { ListedAgent } from './core'
 import { LANGUAGE_NAMES, STRINGS } from './i18n'
 
 const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), colors: {}, hasSessionList: true }
@@ -117,8 +126,9 @@ const isUrgentRow = (row: BoardRow): boolean => row.state === 'waiting' || row.s
 const toneOf = (row: BoardRow): 'error' | 'warning' | undefined =>
   row.state === 'waiting' || row.state === 'failed' ? 'error' : row.state === 'stuck' ? 'warning' : undefined
 
-/** The phase a row is in, or plain running before its first classified call. */
-const phaseName = (row: BoardRow, s: Strings): string => (row.phase === null ? s.running : s.steps[row.phase])
+/** A row's bar in words: how far its task list got, else the phase it is in, or plain running before its first classified call. */
+const barName = (row: BoardRow, s: Strings): string =>
+  row.planTotal > 0 ? `${row.planAt}/${row.planTotal}` : row.phase === null ? s.running : s.steps[row.phase]
 
 /** Starts work nobody waits for; a failure (the module unloaded meanwhile) is dropped. */
 const quietly = (work: Promise<unknown> | undefined): void => {
@@ -131,12 +141,16 @@ export const register: Register = (on, options) => {
   let strings = STRINGS[settings.language]
   // This session's record, written to its file whenever it changes.
   let record: ModRecord | null = null
-  // Subagents that have ended; their Agent call may resolve later.
-  const finished = new Set<string>()
+  // Agents the agent list held before this session's turn began: an earlier turn's.
+  let ignored: ReadonlySet<string> = new Set<string>()
+  // The tool a permission dialog asked about last, until its call ends.
+  let asked: { tool: string; at: number } | null = null
   let isWindows = true
   // Set by session.start: closures over its `$`, for hooks and buttons.
   let flush: (() => Promise<void>) | null = null
   let poll: (() => Promise<void>) | null = null
+  let listAgents: (() => Promise<ListedAgent[] | null>) | null = null
+  let readAgents: (() => Promise<void>) | null = null
   let syncId: (() => Promise<void>) | null = null
   let refreshBranch: (() => Promise<void>) | null = null
   let dismiss: (() => Promise<void>) | null = null
@@ -148,21 +162,20 @@ export const register: Register = (on, options) => {
   const colorOf = (view: Board, project: string): string =>
     (view as Partial<Board>).colors?.[project] ?? PROJECT_COLORS[0] ?? '#378ADD'
 
+  // A change that hands back the record it was given changes nothing, and writes nothing.
   const change = (fn: (r: ModRecord) => ModRecord) => {
-    if (record !== null) {
-      record = fn(record)
-      quietly(flush?.())
-    }
+    if (record === null) return
+    const changed = fn(record)
+    if (changed === record) return
+    record = changed
+    quietly(flush?.())
   }
   const changeTurn = (fn: (t: TurnRecord) => TurnRecord) =>
-    change(r => (r.turn === null ? r : { ...r, turn: fn(r.turn) }))
-  // Subagents that ended: marked now if their Agent call has resolved, or
-  // when it does (a foreground agent ends before its call returns).
-  const noteEnded = (agentIds: readonly string[], at: number) => {
-    if (agentIds.length === 0) return
-    for (const id of agentIds) finished.add(id)
-    changeTurn(t => ({ ...agentIds.reduce(withAgentDone, t), lastActivityAt: at }))
-  }
+    change(r => {
+      if (r.turn === null) return r
+      const turn = fn(r.turn)
+      return turn === r.turn ? r : { ...r, turn }
+    })
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -254,11 +267,38 @@ export const register: Register = (on, options) => {
     } catch {
       kept = null
     }
+    // What the session is doing now: a state that changes later is raised as
+    // session.state, and so is busy or waiting at this load.
+    let status: 'busy' | 'waiting' | 'idle' = 'idle'
+    try {
+      status = (await $.session.info()).state?.status ?? 'idle'
+    } catch {
+      status = 'idle'
+    }
     record =
       kept !== null && kept.endedAt === null && kept.sessionId === id
-        ? { ...kept, heartbeatAt: now, cwd }
-        : newRecord(id, cwd, project, now)
+        ? { ...kept, heartbeatAt: now, cwd, waiting: null, state: { status, since: now } }
+        : { ...newRecord(id, cwd, project, now), state: { status, since: now } }
     quietly(flush())
+
+    // The session's subagents, read from the engine's own list; null when it cannot be read.
+    listAgents = async () => {
+      try {
+        return parseAgents(await $.agent.list())
+      } catch {
+        return null
+      }
+    }
+    // Agents listed already are earlier turns', but for those the kept turn holds.
+    const held = new Set(agentIdsOf(record.turn))
+    ignored = new Set(((await listAgents()) ?? []).flatMap(a => (held.has(a.id) ? [] : [a.id])))
+    readAgents = async () => {
+      if (record?.turn == null) return
+      const listed = await listAgents?.()
+      if (listed === null || listed === undefined) return
+      const at = await $.clock.now()
+      changeTurn(t => withAgents(t, listed, ignored, at))
+    }
 
     // Files of the board folder and the sessions folder, read again only when changed.
     const cache = new Map<string, { mtimeMs: number; size: number; value: unknown }>()
@@ -355,6 +395,8 @@ export const register: Register = (on, options) => {
       if (isPolling) return
       isPolling = true
       try {
+        // This session's subagents first, so its own row is as new as the rest.
+        await readAgents?.()
         const at = await $.clock.now()
         // Another session's settings reach this one here.
         await loadSettings()
@@ -582,10 +624,14 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     await syncId?.()
+    // A new turn counts only the agents it starts: those listed now are an
+    // earlier turn's. A turn carried on keeps counting its own.
+    if (!continuesTurn(record?.turn ?? null, e.text)) {
+      const listed = await listAgents?.()
+      ignored = new Set([...ignored, ...agentIdsOf(record?.turn ?? null), ...(listed ?? []).map(a => a.id)])
+    }
     const at = await $.clock.now()
-    change(r => ({ ...r, waiting: null, turn: startTurn(r.turn, e.turnId, e.text, at) }))
-    // A background agent's notice may be what started this turn.
-    noteEnded(endedTaskIds(e.text), at)
+    change(r => withTurnStart(r, e.turnId, e.text, at))
     quietly(refreshBranch?.())
 
     return next(e)
@@ -595,29 +641,16 @@ export const register: Register = (on, options) => {
   // they wrap go on when that bookkeeping fails: it runs the hooks beneath
   // where the hook had not reached `next`, and replays their answer where it had.
 
-  // A background agent's end reaches the main loop as a task notice folded
-  // into the conversation, while it runs or as the prompt of a new turn.
-  on('session.append', async ($, e, next) => {
-    const appended = await next(e)
-
-    if (e.agentId === undefined && e.message.type !== 'assistant') {
-      const text = e.message.content.flatMap(block => (block.type === 'text' ? [block.text] : [])).join('\n')
-      const ids = endedTaskIds(text)
-      if (ids.length > 0) noteEnded(ids, await $.clock.now())
-    }
-
-    return appended
-  }).catch(($, e, next) => next(e))
-
   on('turn.complete', async ($, e, next) => {
     const at = await $.clock.now()
 
     if (e.agentId !== undefined) {
-      noteEnded([e.agentId], at)
+      // A subagent's end: the agent list says which, and counts as activity.
+      changeTurn(t => ({ ...t, lastActivityAt: at }))
+      quietly(readAgents?.())
     } else {
       change(r => ({
         ...r,
-        waiting: null,
         turn: r.turn === null ? null : { ...r.turn, endedAt: at, isAborted: e.reason === 'aborted' },
       }))
       quietly(poll?.())
@@ -626,10 +659,28 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // What the session is doing, from the engine itself: this alone turns the
+  // record's waiting on and off.
+  on('session.state', async ($, e, next) => {
+    const at = await $.clock.now()
+    const tool = asked !== null && at - asked.at <= LAG_MS ? asked.tool : null
+    change(r => withEngineState(r, e.status, e.waitingFor ?? null, tool, at))
+    quietly(poll?.())
+
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // Adds the one thing session.state does not say: which tool a permission
+  // dialog asks about. It reaches the record with the waiting state, or now
+  // when that state came first.
   on('classic.PermissionRequest', async ($, e, next) => {
     const at = await $.clock.now()
-    change(r => ({ ...r, waiting: { since: at, tool: e.tool_name } }))
-    quietly(poll?.())
+    const tool = e.tool_name
+    asked = { tool, at }
+    if (record?.waiting != null && record.waiting.tool !== tool) {
+      change(r => (r.waiting == null ? r : { ...r, waiting: { ...r.waiting, tool } }))
+      quietly(poll?.())
+    }
 
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -639,11 +690,9 @@ export const register: Register = (on, options) => {
     const tool = String(e.tool)
     const startedAt = await $.clock.now()
 
-    if (isMain) {
-      changeTurn(t => {
-        const turn = withToolStart(t, tool, e, startedAt)
-        return tool === 'Agent' ? withAgentCall(turn, e.tool_use_id) : turn
-      })
+    // The task list's and the wrap-up's own calls are no action of the turn.
+    if (isMain && !isReportTool(tool)) {
+      changeTurn(t => withToolStart(t, tool, e, startedAt))
     } else {
       changeTurn(t => ({ ...t, lastActivityAt: startedAt }))
     }
@@ -653,19 +702,20 @@ export const register: Register = (on, options) => {
     const isDone = ran.deny === undefined && ran.isError !== true
 
     changeTurn(t => {
-      let turn: TurnRecord = { ...t, lastActivityAt: endedAt }
-      if (isDone) turn = withLines(turn, lineDelta(tool, e))
-      if (isMain && tool === 'Agent') {
-        const result = ran.result as { agentId?: unknown } | undefined
-        const agentId = isDone && typeof result?.agentId === 'string' ? result.agentId : null
-        turn = withAgentId(turn, e.tool_use_id, agentId, finished)
-        // An Agent call that failed starts no subagent.
-        if (!isDone) turn = { ...turn, agents: turn.agents.filter(a => a.id !== e.tool_use_id) }
-      }
-      return turn
+      const turn: TurnRecord = { ...t, lastActivityAt: endedAt }
+      return isDone ? withLines(turn, lineDelta(tool, e)) : turn
     })
-    // The dialog, if any, is answered by now.
-    if (isMain && record?.waiting != null) change(r => ({ ...r, waiting: null }))
+    // A call the engine refused, or that failed, changed neither the list nor the turn's close.
+    if (isMain && isDone) {
+      const planChange = planChangeOf(tool, e)
+      if (planChange !== null) change(r => withPlanChange(r, planChange, typeof ran.text === 'string' ? ran.text : null))
+      const wrap = wrapOf(tool, e, endedAt)
+      if (wrap !== null) change(r => withWrap(r, wrap))
+    }
+    // A foreground agent has ended by now, a background one has started.
+    if (tool === 'Agent' || tool === 'Task') quietly(readAgents?.())
+    // The dialog, if this call opened one, is answered by now.
+    if (isMain) asked = null
 
     return ran
   }).catch(($, e, next) => next(e))
@@ -688,12 +738,12 @@ export const register: Register = (on, options) => {
     const counts = countsText(band, s)
 
     const bar = (row: BoardRow) => {
-      const svg = phaseBarSvg(row)
-      const steps = phaseBar(row)
+      const svg = barSvg(row)
+      const steps = barOf(row)
       if (svg !== null && Svg !== null) {
         return (
           <Box key={`bar-${row.sessionId}`} flexShrink={0}>
-            <Svg source={svg} alt={phaseName(row, s)} width={PHASE_BAR_WIDTH} height={PHASE_BAR_HEIGHT} />
+            <Svg source={svg} alt={barName(row, s)} width={PHASE_BAR_WIDTH} height={PHASE_BAR_HEIGHT} />
           </Box>
         )
       }
@@ -721,7 +771,7 @@ export const register: Register = (on, options) => {
       const isUrgent = isUrgentRow(row)
       const go = isUrgent && canJump(row)
       const progress = isUrgent ? null : progressOf(row, s, Svg !== null)
-      const tail = isUrgent ? urgentText(row, s) : (progress?.text ?? '')
+      const tail = isUrgent ? urgentText(row, s) : progress === null ? '' : progressText(progress)
       const [title, sep, project, sep2, rest] = fitParts(
         [row.title, ' · ', row.project, isUrgent ? ' · ' : ' ', tail],
         room - (go ? BUTTON_CELLS : 0) - (progress?.barCells ?? 0),
@@ -803,12 +853,12 @@ export const register: Register = (on, options) => {
     const isSettingsOpen = await read($, settingsOpen)
 
     const bar = (row: BoardRow) => {
-      const svg = phaseBarSvg(row)
-      const steps = phaseBar(row)
+      const svg = barSvg(row)
+      const steps = barOf(row)
       if (svg !== null && Svg !== null) {
         return (
           <Box key={`bar-${row.sessionId}`} flexShrink={0}>
-            <Svg source={svg} alt={phaseName(row, s)} width={PHASE_BAR_WIDTH} height={PHASE_BAR_HEIGHT} />
+            <Svg source={svg} alt={barName(row, s)} width={PHASE_BAR_WIDTH} height={PHASE_BAR_HEIGHT} />
           </Box>
         )
       }
@@ -857,7 +907,8 @@ export const register: Register = (on, options) => {
     const hover = (row: BoardRow) => {
       if (!isDesktop) return null
       const text = hoverText(row, s)
-      const showSteps = row.phase !== null && row.state !== 'done'
+      // The four phases, for a row whose bar is theirs: a task list's own bar already says how far it got.
+      const showSteps = row.phase !== null && row.state !== 'done' && row.planTotal === 0
       if (text === null && !showSteps) return null
       const stepsWidth = showSteps ? textWidth(PHASES.map(p => s.steps[p]).join(' › ')) : 0
       return (
@@ -898,11 +949,14 @@ export const register: Register = (on, options) => {
       const meta = metaText(row, s)
       const tone = row.state === 'stuck' ? 'warning' : undefined
       const progress = progressOf(row, s, Svg !== null)
-      const [project, tags, sep] = fitParts(
-        [row.project, tagsOf(row), ' · '],
-        cols - progress.barCells - textWidth(progress.text),
-        0,
+      // A task list's step gives way first, then the project; the count and the agents stay.
+      const fixed = progress.text + (progress.tail ?? '')
+      const step = fit(
+        progress.step ?? '',
+        cols - progress.barCells - textWidth(fixed) - Math.min(textWidth(row.project), 12) - textWidth(tagsOf(row)) - 3,
       )
+      const detail = progress.text + step + (progress.tail ?? '')
+      const [project, tags, sep] = fitParts([row.project, tagsOf(row), ' · '], cols - progress.barCells - textWidth(detail), 0)
       const action = actionText(row, s)
       return (
         <Box key={`card-${row.sessionId}`} flexDirection="column">
@@ -918,7 +972,7 @@ export const register: Register = (on, options) => {
             <Text color={colorOf(view, row.project)}>{project}</Text>
             <Text dimColor>{tags + sep}</Text>
             {bar(row)}
-            <Text dimColor>{progress.text}</Text>
+            <Text dimColor>{detail}</Text>
           </Box>
           {action !== null ? <Text dimColor>{fit(action, cols)}</Text> : null}
           {hover(row)}
@@ -927,9 +981,12 @@ export const register: Register = (on, options) => {
     }
 
     // As a working row, quieter: the title and when it finished, then the
-    // project. One nobody has looked at yet keeps its title at full strength.
+    // project and the question it left, if any. One nobody has looked at yet
+    // keeps its title at full strength.
     const doneRow = (row: BoardRow) => {
       const meta = metaText(row, s)
+      // The question its turn left, where a row without one has nothing.
+      const [place, ask] = fitParts([row.project + tagsOf(row), row.ask === null ? '' : ` · ${row.ask}`], cols, 1)
       return (
         <Box key={`done-${row.sessionId}`} flexDirection="column">
           <Box flexDirection="row" alignItems="center">
@@ -938,7 +995,7 @@ export const register: Register = (on, options) => {
             {goOnHover(row)}
             <Text dimColor>{meta}</Text>
           </Box>
-          <Text dimColor>{fit(row.project + tagsOf(row), cols)}</Text>
+          <Text dimColor>{place + ask}</Text>
           {hover(row)}
         </Box>
       )

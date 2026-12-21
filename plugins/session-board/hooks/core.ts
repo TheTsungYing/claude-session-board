@@ -8,10 +8,14 @@ import type {
   Language,
   ModRecord,
   Phase,
+  PlanRecord,
+  PlanStep,
   RowState,
   SessionEntry,
   Settings,
   TurnRecord,
+  WaitingFor,
+  WrapRecord,
 } from '../types'
 import type { Strings } from './i18n'
 
@@ -62,6 +66,26 @@ export const LAG_MS = 10 * SECOND
 export const MAX_RECENT = 6
 /** Characters of the prompt a turn keeps. */
 export const MAX_TEXT = 120
+/** Steps of a task list a record keeps, and characters of each. */
+export const MAX_STEPS = 30
+export const MAX_STEP_TEXT = 100
+/** Characters a record keeps of a wrap-up's recap, its question and each answer's label. */
+export const MAX_RECAP = 300
+export const MAX_ASK = 160
+export const MAX_LABEL = 40
+/** Characters a record keeps of what a subagent says it is doing. */
+export const MAX_AGENT_LABEL = 80
+
+/** The desktop app's task-list tool, its closing tool, and the built-in list a terminal session keeps. */
+export const PLAN_TOOL = 'mcp__ccd_turn__update_plan'
+export const WRAP_TOOL = 'mcp__ccd_turn__wrap_up'
+export const TODO_TOOL = 'TodoWrite'
+
+/**
+ * Tools that only report on the turn: they move no phase, are no action
+ * worth showing, and do not make a plain answer into work.
+ */
+export const isReportTool = (tool: string): boolean => tool === PLAN_TOOL || tool === WRAP_TOOL || tool === TODO_TOOL
 
 export const LANGUAGES: readonly Language[] = ['en', 'zh-TW']
 
@@ -538,41 +562,292 @@ export const withToolStart = (turn: TurnRecord, tool: string, input: unknown, no
   lastActivityAt: now,
   phase: laterPhase(turn.phase, phaseOf(tool, input)),
   recent: [...turn.recent, { at: now, label: actionOf(tool, input) }].slice(-MAX_RECENT),
-  agents:
-    tool === 'Agent'
-      ? [...turn.agents, { id: '', description: oneLine(field(input, 'description') ?? 'Agent', 60), agentId: null, isDone: false }]
-      : turn.agents,
 })
-
-/** Names the Agent call `toolUseId` just started (the last nameless agent). */
-export const withAgentCall = (turn: TurnRecord, toolUseId: string): TurnRecord => {
-  const at = turn.agents.findLastIndex(a => a.id === '')
-  if (at < 0) return turn
-  return { ...turn, agents: turn.agents.map((a, i) => (i === at ? { ...a, id: toolUseId } : a)) }
-}
-
-/** Ties an Agent call to the subagent id its result named. */
-export const withAgentId = (
-  turn: TurnRecord,
-  toolUseId: string,
-  agentId: string | null,
-  finished: ReadonlySet<string>,
-): TurnRecord => ({
-  ...turn,
-  agents: turn.agents.map(a =>
-    a.id === toolUseId ? { ...a, agentId, isDone: a.isDone || (agentId !== null && finished.has(agentId)) } : a,
-  ),
-})
-
-export const withAgentDone = (turn: TurnRecord, agentId: string): TurnRecord =>
-  turn.agents.some(a => a.agentId === agentId)
-    ? { ...turn, agents: turn.agents.map(a => (a.agentId === agentId ? { ...a, isDone: true } : a)) }
-    : turn
 
 export const withLines = (turn: TurnRecord, delta: { added: number; removed: number }): TurnRecord =>
   delta.added === 0 && delta.removed === 0
     ? turn
     : { ...turn, added: turn.added + delta.added, removed: turn.removed + delta.removed }
+
+// ---- The task list
+
+const STEP_STATUSES: readonly PlanStep['status'][] = ['pending', 'in_progress', 'completed']
+
+const stepsOf = (raw: unknown): PlanStep[] | null => {
+  if (!Array.isArray(raw)) return null
+  const steps = (raw as unknown[]).flatMap((one): PlanStep[] => {
+    const content = field(one, 'content')
+    const status = STEP_STATUSES.find(st => st === field(one, 'status'))
+    return content === null || status === undefined ? [] : [{ content: oneLine(content, MAX_STEP_TEXT), status }]
+  })
+  return steps.length === 0 ? null : steps.slice(0, MAX_STEPS)
+}
+
+/**
+ * What a task-list call asks for: the whole list anew, the step in progress
+ * done and the next begun, or steps (counted from 1) marked done and one
+ * begun.
+ */
+export type PlanChange =
+  | { kind: 'replace'; steps: PlanStep[] }
+  | { kind: 'advance' }
+  | { kind: 'mark'; done: number[]; start: number | null }
+
+/**
+ * The change a tool call makes to the task list, or null when it makes none:
+ * another tool, or arguments in no form known. `update_plan` carries `items`
+ * for the whole list, else `advance` or `done`/`start`; `TodoWrite` always
+ * carries the whole list as `todos`.
+ */
+export const planChangeOf = (tool: string, input: unknown): PlanChange | null => {
+  if (input === null || typeof input !== 'object') return null
+  const o = input as Record<string, unknown>
+  if (tool === TODO_TOOL) {
+    const steps = stepsOf(o.todos)
+    return steps === null ? null : { kind: 'replace', steps }
+  }
+  if (tool !== PLAN_TOOL) return null
+  const steps = stepsOf(o.items)
+  if (steps !== null) return { kind: 'replace', steps }
+  if (o.advance === true) return { kind: 'advance' }
+  const done = Array.isArray(o.done) ? (o.done as unknown[]).filter((n): n is number => Number.isInteger(n)) : []
+  const start = Number.isInteger(o.start) ? (o.start as number) : null
+  return done.length === 0 && start === null ? null : { kind: 'mark', done, start }
+}
+
+/** The steps after a change; an increment with no list kept leaves none. */
+export const applyPlanChange = (steps: readonly PlanStep[] | null, change: PlanChange): PlanStep[] | null => {
+  if (change.kind === 'replace') return change.steps
+  if (steps === null) return null
+  if (change.kind === 'advance') {
+    const current = steps.findIndex(st => st.status === 'in_progress')
+    const closed = steps.map((st, i): PlanStep => (i === current ? { ...st, status: 'completed' } : st))
+    const next = closed.findIndex(st => st.status === 'pending')
+    return closed.map((st, i): PlanStep => (i === next ? { ...st, status: 'in_progress' } : st))
+  }
+  return steps.map((st, i): PlanStep =>
+    change.done.includes(i + 1)
+      ? { ...st, status: 'completed' }
+      : change.start === i + 1
+        ? { ...st, status: 'in_progress' }
+        : st,
+  )
+}
+
+/**
+ * The steps checked against the tool's own answer (`Plan updated: step 2 of 3
+ * is in progress.`). The answer is never the source, only a check: steps
+ * that already agree, or an answer in other words, come back as they are.
+ * Where the step in progress drifted, the steps are set to what the answer
+ * says; where the count itself differs the list is not the app's any more
+ * and is dropped, so the row falls back to its phase.
+ */
+export const checkedPlan = (steps: readonly PlanStep[] | null, resultText: string | null): PlanStep[] | null => {
+  if (steps === null) return null
+  const said = /\bstep\s+(\d+)\s+of\s+(\d+)\b/i.exec(resultText ?? '')
+  if (said === null) return [...steps]
+  const at = Number(said[1])
+  const total = Number(said[2])
+  if (total !== steps.length || at < 1 || at > total) return null
+  if (steps.findIndex(st => st.status === 'in_progress') === at - 1) return [...steps]
+  return steps.map((st, i): PlanStep =>
+    i < at - 1
+      ? { ...st, status: 'completed' }
+      : i === at - 1
+        ? { ...st, status: 'in_progress' }
+        : st.status === 'in_progress'
+          ? { ...st, status: 'pending' }
+          : st,
+  )
+}
+
+/**
+ * The record after a task-list call the engine ran: the change applied to
+ * the kept list, checked against the tool's answer, and the list marked as
+ * the running turn's. Unchanged outside a turn.
+ */
+export const withPlanChange = (record: ModRecord, change: PlanChange, resultText: string | null): ModRecord => {
+  if (record.turn === null) return record
+  const steps = checkedPlan(applyPlanChange(record.plan?.steps ?? null, change), resultText)
+  return { ...record, plan: steps === null ? null : { steps, turnId: record.turn.id } }
+}
+
+/** The task list a turn shows as its progress: the kept one, if a call of this turn wrote or moved it. */
+export const livePlan = (record: ModRecord | null): PlanRecord | null => {
+  const plan = record?.plan ?? null
+  return plan !== null && record?.turn != null && plan.turnId === record.turn.id && plan.steps.length > 0 ? plan : null
+}
+
+/**
+ * Where a list stands: the step in progress counted from 1, or how many are
+ * completed when none is; how many there are; and the text of the step in
+ * progress, else of the next one pending.
+ */
+export const planProgress = (steps: readonly PlanStep[]): { at: number; total: number; step: string | null } => {
+  const current = steps.findIndex(st => st.status === 'in_progress')
+  const completed = steps.filter(st => st.status === 'completed').length
+  const shown = current >= 0 ? steps[current] : steps.find(st => st.status === 'pending')
+  return { at: current >= 0 ? current + 1 : completed, total: steps.length, step: shown?.content ?? null }
+}
+
+// ---- The wrap-up
+
+/** What a `wrap_up` call says of its turn, or null for another tool or a call with no recap. */
+export const wrapOf = (tool: string, input: unknown, now: number): WrapRecord | null => {
+  if (tool !== WRAP_TOOL || input === null || typeof input !== 'object') return null
+  const o = input as Record<string, unknown>
+  const recap = str(o.recap)
+  if (recap === null) return null
+  const ask = str(o.ask)
+  const actions = Array.isArray(o.actions) ? (o.actions as unknown[]).flatMap(a => field(a, 'label') ?? []) : []
+  return {
+    recap: oneLine(recap, MAX_RECAP),
+    ask: ask === null ? null : oneLine(ask, MAX_ASK),
+    actions: actions.slice(0, 4).map(label => oneLine(label, MAX_LABEL)),
+    isBlocked: o.blocked === true,
+    at: now,
+  }
+}
+
+/**
+ * The record after its turn's `wrap_up` ran: the wrap-up kept on the turn,
+ * and the turn's task list checked off, as the app does.
+ */
+export const withWrap = (record: ModRecord, wrap: WrapRecord): ModRecord => {
+  if (record.turn === null) return record
+  const plan = livePlan(record)
+  return {
+    ...record,
+    turn: { ...record.turn, wrap },
+    ...(plan === null ? {} : { plan: { ...plan, steps: plan.steps.map(st => ({ ...st, status: 'completed' as const })) } }),
+  }
+}
+
+/** A recap's first sentence, which is the session's status line. */
+export const firstSentence = (text: string): string => {
+  const end = /[.!?](?=\s)|[。！？]/.exec(text)
+  return end === null ? text : text.slice(0, end.index + 1)
+}
+
+/** A finished turn that closed on a question its session cannot go on without. */
+export const isBlockedTurn = (turn: TurnRecord | null): boolean =>
+  turn !== null && turn.endedAt !== null && !turn.isAborted && turn.wrap?.isBlocked === true
+
+// ---- Subagents
+
+/** One agent of the session as `$.agent.list()` gave it, the fields used. */
+export type ListedAgent = { id: string; parentId: string | null; status: string; label: string; description: string }
+
+/** The agents of `$.agent.list()`'s answer; entries without an id or a status are left out. */
+export const parseAgents = (raw: unknown): ListedAgent[] => {
+  if (!Array.isArray(raw)) return []
+  return (raw as unknown[]).flatMap((one): ListedAgent[] => {
+    const id = field(one, 'id')
+    const status = field(one, 'status')
+    if (id === null || status === null) return []
+    const description = field(one, 'description') ?? ''
+    return [{ id, parentId: field(one, 'parentId'), status, description, label: field(one, 'label') ?? description }]
+  })
+}
+
+/** Whether an agent's loop no longer runs: anything but pending, running, or waiting on the user. */
+export const isAgentDone = (status: string): boolean => status !== 'pending' && status !== 'running' && status !== 'waiting'
+
+/** The id an agent record is known by in the agent list: a record written before the list was read keeps it apart. */
+const agentKey = (agent: AgentRecord): string => agent.agentId ?? agent.id
+
+/** The agent ids a turn's record holds. */
+export const agentIdsOf = (turn: TurnRecord | null): string[] => turn?.agents.map(agentKey) ?? []
+
+/**
+ * The turn with its subagents as the agent list now has them. An agent in
+ * `ignored` (listed before the turn began: an earlier turn's) is left out;
+ * one the turn holds that the list no longer has is done. Any change counts
+ * as activity, so a turn whose subagents move is not stuck. The same turn
+ * comes back when nothing changed.
+ */
+export const withAgents = (
+  turn: TurnRecord,
+  listed: readonly ListedAgent[],
+  ignored: ReadonlySet<string>,
+  now: number,
+): TurnRecord => {
+  const byId = new Map(listed.map(a => [a.id, a]))
+  const held = new Set(turn.agents.map(agentKey))
+  const recordOf = (a: ListedAgent): AgentRecord => ({
+    id: a.id,
+    description: oneLine(a.description, 60),
+    agentId: a.id,
+    isDone: isAgentDone(a.status),
+    parentId: a.parentId,
+    status: a.status,
+    label: oneLine(a.label, MAX_AGENT_LABEL),
+  })
+  const agents = [
+    ...turn.agents.map((known): AgentRecord => {
+      const current = byId.get(agentKey(known))
+      return current !== undefined ? recordOf(current) : known.isDone ? known : { ...known, isDone: true }
+    }),
+    ...listed.filter(a => !held.has(a.id) && !ignored.has(a.id)).map(recordOf),
+  ]
+  return JSON.stringify(agents) === JSON.stringify(turn.agents) ? turn : { ...turn, agents, lastActivityAt: now }
+}
+
+// ---- The session's own state
+
+/**
+ * The record after `session.state` said what the session is doing. It alone
+ * turns the record's waiting on and off: on with what the session waits on
+ * and, for a permission dialog, the tool `classic.PermissionRequest` named
+ * just before (`tool`, null when none did).
+ */
+export const withEngineState = (
+  record: ModRecord,
+  status: 'busy' | 'waiting' | 'idle',
+  waitingFor: WaitingFor | string | null,
+  tool: string | null,
+  now: number,
+): ModRecord => ({
+  ...record,
+  state: { status, since: now },
+  waiting:
+    status === 'waiting'
+      ? { since: record.waiting?.since ?? now, tool: tool ?? record.waiting?.tool ?? null, reason: waitingFor }
+      : null,
+})
+
+/**
+ * Whether the session waits on a dialog, by its record and its sessions
+ * file. Both repeat the engine's own state, the record first, so where the
+ * record carries that state its waiting is the answer; the sessions file
+ * counts only when it changed after the record's state did (the mod missed
+ * a change). A record from before `session.state` was hooked knows a dialog
+ * from `classic.PermissionRequest` alone: there the sessions file says, and
+ * a status later than the dialog (auto mode approved it) overrides it.
+ */
+const isWaiting = (entry: SessionEntry | null, record: ModRecord | null, isFresh: boolean): boolean => {
+  const own = isFresh ? (record?.state ?? null) : null
+  if (own !== null) {
+    return record?.waiting != null || (entry?.status === 'waiting' && (entry.statusUpdatedAt ?? 0) > own.since)
+  }
+  const isModWaiting =
+    record?.waiting != null && isFresh && (entry === null || (entry.statusUpdatedAt ?? 0) <= record.waiting.since)
+  return entry?.status === 'waiting' || isModWaiting
+}
+
+/**
+ * Whether work goes on behind a turn the main loop has left: a subagent
+ * still runs, or the engine still calls the session busy (a workflow's
+ * agents are in no list). Either stops counting once the turn's activity
+ * goes quiet for the stuck threshold: its end went unseen.
+ */
+const worksBehind = (record: ModRecord, turn: TurnRecord, now: number, stuckMs: number): boolean =>
+  (turn.agents.some(a => !a.isDone) || (turn.endedAt !== null && record.state?.status === 'busy')) &&
+  now - turn.lastActivityAt <= stuckMs
+
+/** The session's own state idle well after its running turn's last activity: the mod missed the turn's end. */
+const isIdleSince = (record: ModRecord, turn: TurnRecord): boolean =>
+  record.state?.status === 'idle' && record.state.since > turn.lastActivityAt + LAG_MS
 
 // ---- The board
 
@@ -611,12 +886,9 @@ export const stateOf = (
   dismissedAt: number,
 ): RowState | null => {
   const isFresh = record !== null && now - record.heartbeatAt <= OFFLINE_MS
-  // The mod sees a dialog open at once; the sessions file says so ~2 s later.
-  // A later status than the dialog (auto mode approved it) overrides it.
-  const isModWaiting =
-    record?.waiting != null && isFresh && (entry === null || (entry.statusUpdatedAt ?? 0) <= record.waiting.since)
 
-  if (entry?.status === 'waiting' || isModWaiting) return 'waiting'
+  // A dialog open now, or a turn that closed on a question it cannot go on without.
+  if (isWaiting(entry, record, isFresh) || (isFresh && isBlockedTurn(record.turn))) return 'waiting'
 
   if (record !== null && !isFresh) {
     return isRunning(record.turn) || entry?.status === 'busy' ? 'offline' : null
@@ -627,12 +899,10 @@ export const stateOf = (
   // after the turn's last activity means the mod missed the end.
   const isMissedEnd =
     isRunning(turn) &&
-    entry?.status === 'idle' &&
-    (entry.statusUpdatedAt ?? 0) > turn.lastActivityAt + 10 * SECOND
-  // Background subagents keep working after the main loop's turn ends. One
-  // whose end went unseen stops counting once its activity goes quiet.
-  const hasPendingAgents =
-    turn !== null && turn.agents.some(a => !a.isDone) && now - turn.lastActivityAt <= stuckMs
+    ((entry?.status === 'idle' && (entry.statusUpdatedAt ?? 0) > turn.lastActivityAt + LAG_MS) ||
+      (record !== null && isIdleSince(record, turn)))
+  // Background subagents keep working after the main loop's turn ends.
+  const hasPendingAgents = record !== null && turn !== null && worksBehind(record, turn, now, stuckMs)
   const isBusy = record !== null ? (isRunning(turn) && !isMissedEnd) || hasPendingAgents : entry?.status === 'busy'
 
   if (isBusy) {
@@ -676,13 +946,15 @@ export const appStateOf = (
   const turn = record?.turn ?? null
   const newest = Math.max(
     entry?.statusUpdatedAt ?? 0,
-    isFresh ? Math.max(turn?.startedAt ?? 0, turn?.endedAt ?? 0, record.waiting?.since ?? 0) : 0,
+    isFresh
+      ? Math.max(turn?.startedAt ?? 0, turn?.endedAt ?? 0, record.waiting?.since ?? 0, record.state?.since ?? 0)
+      : 0,
   )
   if (app.state === null || newest > appAt) return shown(stateOf(entry, record, now, stuckMs, dismissedAt))
 
-  const isModWaiting =
-    record?.waiting != null && isFresh && (entry === null || (entry.statusUpdatedAt ?? 0) <= record.waiting.since)
-  if (app.state === 'needs_input' || entry?.status === 'waiting' || isModWaiting) return shown('waiting')
+  if (app.state === 'needs_input' || isWaiting(entry, record, isFresh) || (isFresh && isBlockedTurn(turn))) {
+    return shown('waiting')
+  }
   if (app.state === 'failed') return shown('failed')
 
   // The mod there stopped writing while the app still sees work.
@@ -695,9 +967,10 @@ export const appStateOf = (
     const isMissedEnd =
       isRunning(turn) &&
       (appAt > turn.lastActivityAt + LAG_MS ||
-        (entry?.status === 'idle' && (entry.statusUpdatedAt ?? 0) > turn.lastActivityAt + LAG_MS)) &&
+        (entry?.status === 'idle' && (entry.statusUpdatedAt ?? 0) > turn.lastActivityAt + LAG_MS) ||
+        isIdleSince(record, turn)) &&
       app.state !== 'working'
-    const hasPendingAgents = turn.agents.some(a => !a.isDone) && now - turn.lastActivityAt <= stuckMs
+    const hasPendingAgents = worksBehind(record, turn, now, stuckMs)
     if ((isRunning(turn) && !isMissedEnd) || hasPendingAgents || app.state === 'working') {
       return shown(isRunning(turn) && now - turn.lastActivityAt > stuckMs ? 'stuck' : 'running')
     }
@@ -740,7 +1013,14 @@ const toRow = (
       ? oneLine(turn.text, 50)
       : (name ?? projectOf(cwd))
   const busySince = turn?.startedAt ?? (entry?.status === 'busy' ? entry.statusUpdatedAt : null)
-  const waitingTool = record?.waiting != null && now - record.heartbeatAt <= OFFLINE_MS ? record.waiting.tool : null
+  const isFresh = record !== null && now - record.heartbeatAt <= OFFLINE_MS
+  const waiting = isFresh ? (record.waiting ?? null) : null
+  const isWorking = state === 'running' || state === 'stuck'
+  const plan = isWorking && isFresh ? livePlan(record) : null
+  const progress = plan === null ? null : planProgress(plan.steps)
+  // Kept until the session's next turn starts, like the turn itself.
+  const wrap = isFresh && turn !== null && turn.endedAt !== null ? (turn.wrap ?? null) : null
+  const top = turn?.agents.filter(a => a.parentId == null) ?? []
 
   let elapsedMin: number | null = null
   let sinceMin: number | null = null
@@ -754,7 +1034,12 @@ const toRow = (
     sinceMin = endedAt === null ? null : minutes(now - endedAt)
   }
   if (state === 'offline' && record !== null) sinceMin = minutes(now - record.heartbeatAt)
-  const latest = state === 'running' || state === 'stuck' ? (turn?.recent.at(-1) ?? null) : null
+  const latest = isWorking ? (turn?.recent.at(-1) ?? null) : null
+  // While the main loop only waits for its subagents (its turn over, or its
+  // latest action their start), what one of them is doing says more.
+  const busyAgent = isWorking ? (turn?.agents.find(a => !a.isDone && (a.label ?? '') !== '') ?? null) : null
+  const isAgentAction =
+    busyAgent !== null && (turn?.endedAt != null || latest === null || /^(Agent|Task)\b/.test(latest.label))
   const sessionId = record?.sessionId ?? entry?.sessionId ?? app?.sessionId ?? ''
   const hostSessionId = app?.sessionId ?? entry?.hostSessionId ?? record?.appId ?? null
 
@@ -767,11 +1052,17 @@ const toRow = (
     branch: record?.branch ?? null,
     state,
     isUnread,
-    waitingTool,
-    waitingFor: entry?.status === 'waiting' ? entry.waitingFor : null,
+    waitingTool: waiting?.tool ?? null,
+    waitingFor: waiting?.reason ?? (entry?.status === 'waiting' ? entry.waitingFor : null),
+    isBlocked: state === 'waiting' && isFresh && isBlockedTurn(turn),
+    ask: wrap?.ask ?? null,
+    recap: wrap === null ? null : firstSentence(wrap.recap),
     phase: turn?.phase ?? null,
-    agentsDone: turn?.agents.filter(a => a.isDone).length ?? 0,
-    agentsTotal: turn?.agents.length ?? 0,
+    planAt: progress?.at ?? 0,
+    planTotal: progress?.total ?? 0,
+    planStep: progress?.step ?? null,
+    agentsDone: top.filter(a => a.isDone).length,
+    agentsTotal: top.length,
     elapsedMin,
     sinceMin,
     added: turn?.added ?? 0,
@@ -785,9 +1076,18 @@ const toRow = (
     name: app?.name ?? null,
     hasMod: record !== null,
     recent: turn?.recent.map(r => r.label).reverse() ?? [],
-    agents: turn?.agents.map((a: AgentRecord) => ({ description: a.description, isDone: a.isDone })) ?? [],
-    action: latest?.label ?? null,
-    actionMin: latest === null ? null : minutes(now - latest.at),
+    agents:
+      turn?.agents.map((a: AgentRecord) => ({
+        id: a.agentId ?? a.id,
+        parentId: a.parentId ?? null,
+        description: a.description,
+        label: a.label ?? a.description,
+        status: a.status ?? null,
+        isDone: a.isDone,
+      })) ?? [],
+    isAgentAction,
+    action: isAgentAction ? (busyAgent.label ?? null) : (latest?.label ?? null),
+    actionMin: isAgentAction || latest === null ? null : minutes(now - latest.at),
   }
 }
 
@@ -1082,12 +1382,28 @@ export const staleFiles = (entries: readonly { name: string; mtimeMs: number }[]
 
 // ---- Words
 
+/** Everything `session.state` says a session can wait on. */
+export const WAITING_REASONS: readonly WaitingFor[] = [
+  'permission prompt',
+  'input needed',
+  'dialog open',
+  'goal proposal',
+  'sandbox request',
+  'worker request',
+]
+
 /** Why a row waits, in words. */
 export const waitingText = (row: BoardRow, s: Strings): string => {
   if (row.waitingTool === 'AskUserQuestion') return s.waitAnswer
   if (row.waitingTool !== null) return s.waitApprove(row.waitingTool)
-  if (row.waitingFor === null || /^input needed$/i.test(row.waitingFor)) return s.waitInput
-  return s.waitFor(row.waitingFor)
+  if (row.waitingFor !== null) {
+    const reason = row.waitingFor.toLowerCase()
+    const known = WAITING_REASONS.find(r => r === reason)
+    return known === undefined ? s.waitFor(row.waitingFor) : s.waitReasons[known]
+  }
+  // No dialog is open: the turn closed on a question, which is the reason.
+  if (row.isBlocked) return row.ask ?? s.waitAnswer
+  return s.waitInput
 }
 
 /** Why a row needs you: what it waits for, that it failed, or how long it has been stuck. */
@@ -1193,12 +1509,17 @@ const fitList = (parts: readonly string[], cols: number, shrink: number): string
   })
 }
 
-/** What shows when the pointer is on a row: branch, how long a finished turn took, lines changed. */
+/**
+ * What shows when the pointer is on a row: branch, how long a finished turn
+ * took, lines changed, and last (the line is cut there) how a finished turn
+ * summed itself up.
+ */
 export const hoverText = (row: BoardRow, s: Strings): string | null => {
   const parts = [
     ...(row.branch === null ? [] : [row.branch]),
     ...(row.state === 'done' && row.elapsedMin !== null ? [s.took(s.minutes(row.elapsedMin))] : []),
     ...(row.added > 0 || row.removed > 0 ? [`+${row.added} −${row.removed}`] : []),
+    ...(row.state === 'done' && row.recap !== null ? [row.recap] : []),
   ]
   return parts.length === 0 ? null : parts.join(' · ')
 }
@@ -1210,32 +1531,65 @@ export const hoverText = (row: BoardRow, s: Strings): string | null => {
 export const continuesTurn = (turn: TurnRecord | null, text: string): turn is TurnRecord =>
   turn !== null && (/<task-notification\b/i.test(text) || turn.agents.some(a => !a.isDone))
 
-/** The turn a session starts: the last one again when it continues, else a new one. */
+/**
+ * The turn a session starts: the last one again when it continues, else a
+ * new one. Either way the last turn's wrap-up is over.
+ */
 export const startTurn = (turn: TurnRecord | null, id: string, text: string, now: number): TurnRecord =>
   continuesTurn(turn, text)
-    ? { ...turn, id, endedAt: null, isAborted: false, lastActivityAt: now }
+    ? { ...turn, id, endedAt: null, isAborted: false, lastActivityAt: now, wrap: null }
     : newTurn(id, text, now)
 
 /**
- * Subagents a background task notice says have ended: the `<task-id>` of each
- * `<task-notification>` in `text`. A background agent's end reaches the main
- * loop this way, as a row of the conversation or the prompt of a new turn.
+ * The record as its session's turn starts. The task list is kept, since a
+ * call of the new turn may only move it on, but it belongs to the turn that
+ * last touched it: a turn carried on takes it along, a new turn shows none
+ * until it writes or moves it.
  */
-export const endedTaskIds = (text: string): string[] =>
-  [...text.matchAll(/<task-notification\b[\s\S]*?<\/task-notification>/gi)].flatMap(block => {
-    const id = /<task-id>\s*([^<\s]+)\s*<\/task-id>/i.exec(block[0])?.[1]
-    return id === undefined ? [] : [id]
-  })
+export const withTurnStart = (record: ModRecord, id: string, text: string, now: number): ModRecord => {
+  const plan = record.plan ?? null
+  const last = record.turn
+  const isCarried = continuesTurn(last, text) && plan !== null && plan.turnId === last.id
+  return {
+    ...record,
+    waiting: null,
+    turn: startTurn(last, id, text, now),
+    ...(plan === null ? {} : { plan: isCarried ? { ...plan, turnId: id } : plan }),
+  }
+}
 
-/** A row's phase bar, its two parts apart so the lit one can take a color. */
+/** A row's bar, its two parts apart so the lit one can take a color. */
 export type PhaseBar = { filled: string; empty: string }
 
-/** The bar before a working row's detail line; null for a row not working or with no phase yet. */
+const showsBar = (row: BoardRow): boolean => row.state === 'running' || row.state === 'stuck' || row.state === 'waiting'
+
+/** The phase bar before a working row's detail line; null for a row not working or with no phase yet. */
 export const phaseBar = (row: BoardRow): PhaseBar | null => {
-  if (row.phase === null || (row.state !== 'running' && row.state !== 'stuck' && row.state !== 'waiting')) return null
+  if (row.phase === null || !showsBar(row)) return null
   const n = PHASES.indexOf(row.phase) + 1
   return { filled: '■'.repeat(n), empty: '□'.repeat(PHASES.length - n) }
 }
+
+/** Steps a task-list bar draws at most; a longer list lights the same share of this many. */
+export const PLAN_BAR_STEPS = 8
+
+/**
+ * The task-list bar: one step per item, lit up to the one in progress; null
+ * for a row with no list. Past PLAN_BAR_STEPS items the bar keeps that many
+ * steps and lights the same share: at least one once work began, and not all
+ * before the last item is reached.
+ */
+export const planBar = (row: BoardRow): PhaseBar | null => {
+  if (row.planTotal <= 0 || !showsBar(row)) return null
+  const cells = Math.min(row.planTotal, PLAN_BAR_STEPS)
+  const at = Math.min(row.planAt, row.planTotal)
+  const share = Math.round((at / row.planTotal) * cells)
+  const lit = at <= 0 ? 0 : at >= row.planTotal ? cells : Math.min(cells - 1, Math.max(1, share))
+  return { filled: '■'.repeat(lit), empty: '□'.repeat(cells - lit) }
+}
+
+/** The bar a row draws: its task list's when it has one, else its phase's. */
+export const barOf = (row: BoardRow): PhaseBar | null => planBar(row) ?? phaseBar(row)
 
 export const PHASE_BAR_WIDTH = 40
 export const PHASE_BAR_HEIGHT = 6
@@ -1243,39 +1597,69 @@ export const PHASE_BAR_HEIGHT = 6
 /** Lit steps take the state's color: amber working, orange stuck, red waiting. */
 const BAR_COLORS = { running: '#EF9F27', stuck: '#D85A30', waiting: '#E24B4A', track: '#8F8B8340' }
 
-/** The phase bar as a picture: four rounded steps, lit up to the phase reached in the state's color. */
-export const phaseBarSvg = (row: BoardRow): string | null => {
-  const bar = phaseBar(row)
-  if (bar === null) return null
+/** A bar as a picture: rounded steps across a fixed width, the lit ones in the state's color. */
+const svgOf = (bar: PhaseBar, row: BoardRow): string => {
   const lit = row.state === 'waiting' ? BAR_COLORS.waiting : row.state === 'stuck' ? BAR_COLORS.stuck : BAR_COLORS.running
+  const cells = bar.filled.length + bar.empty.length
   const gap = 2
-  const w = (PHASE_BAR_WIDTH - gap * (PHASES.length - 1)) / PHASES.length
-  const steps = PHASES.map((_, i) => {
+  const w = (PHASE_BAR_WIDTH - gap * (cells - 1)) / cells
+  const steps = Array.from({ length: cells }, (_, i) => {
     const fill = i < bar.filled.length ? lit : BAR_COLORS.track
     return `<rect x="${i * (w + gap)}" y="0" width="${w}" height="${PHASE_BAR_HEIGHT}" rx="2" fill="${fill}"/>`
   })
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${PHASE_BAR_WIDTH}" height="${PHASE_BAR_HEIGHT}" viewBox="0 0 ${PHASE_BAR_WIDTH} ${PHASE_BAR_HEIGHT}">${steps.join('')}</svg>`
 }
 
+/** The phase bar as a picture: four rounded steps, lit up to the phase reached in the state's color. */
+export const phaseBarSvg = (row: BoardRow): string | null => {
+  const bar = phaseBar(row)
+  return bar === null ? null : svgOf(bar, row)
+}
+
+/** The row's bar as a picture, the same size whichever it is: its task list's, else its phase's. */
+export const barSvg = (row: BoardRow): string | null => {
+  const bar = barOf(row)
+  return bar === null ? null : svgOf(bar, row)
+}
+
 /** Cells the bar picture is given in a line, its margin included. */
 export const BAR_CELLS = 6
 
-/** The words after a row's bar: the phase, and the agents when the turn started any; and the cells the bar takes. */
-export type Progress = { text: string; barCells: number }
+/**
+ * The words after a row's bar, and the cells the bar takes. A row with a
+ * task list reads `2/5`, then the step in progress (`step`, the part to cut
+ * first when the line is short), then the agents (`tail`). A row without
+ * reads its phase and the agents, all in `text`.
+ */
+export type Progress = { text: string; barCells: number; step?: string; tail?: string }
 
 export const progressOf = (row: BoardRow, s: Strings, hasPicture: boolean): Progress => {
-  const hasBar = phaseBar(row) !== null
-  const phase = row.phase === null ? s.running : s.steps[row.phase]
+  const bar = barOf(row)
+  const barCells = bar === null ? 0 : hasPicture ? BAR_CELLS : bar.filled.length + bar.empty.length
+  const lead = bar === null ? '' : ' '
   const agents = agentsText(row, s)
-  return {
-    text: `${hasBar ? ' ' : ''}${phase}${agents === null ? '' : ` · ${agents}`}`,
-    barCells: hasBar ? (hasPicture ? BAR_CELLS : PHASES.length) : 0,
+  if (row.planTotal > 0) {
+    return {
+      text: `${lead}${row.planAt}/${row.planTotal}`,
+      barCells,
+      step: row.planStep === null ? '' : ` ${row.planStep}`,
+      tail: agents === null ? '' : ` · ${agents}`,
+    }
   }
+  const phase = row.phase === null ? s.running : s.steps[row.phase]
+  return { text: `${lead}${phase}${agents === null ? '' : ` · ${agents}`}`, barCells }
 }
 
-/** What a working row is doing: its latest action and when it began; a stuck row says how long already. */
+/** A row's progress as one string. */
+export const progressText = (progress: Progress): string => `${progress.text}${progress.step ?? ''}${progress.tail ?? ''}`
+
+/**
+ * What a working row is doing: its latest action and when it began (a stuck
+ * row says how long already), or what its subagent says it is doing.
+ */
 export const actionText = (row: BoardRow, s: Strings): string | null => {
   if (row.action === null) return null
+  if (row.isAgentAction) return s.agentAction(row.action)
   if (row.state === 'stuck' || row.actionMin === null) return row.action
   return s.actionAt(row.action, row.actionMin === 0 ? s.justNow : s.ago(s.minutes(row.actionMin)))
 }

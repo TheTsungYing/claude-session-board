@@ -1,10 +1,14 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import type { AppSession, ModRecord, SessionEntry, TurnRecord } from '../types'
+import type { AppSession, BoardRow, ModRecord, SessionEntry, TurnRecord } from '../types'
 import {
   APP_JITTER_MS,
   MINUTE,
+  PLAN_TOOL,
   SECOND,
+  TODO_TOOL,
+  WAITING_REASONS,
+  WRAP_TOOL,
   actionOf,
   actionText,
   appSessionsOf,
@@ -13,19 +17,23 @@ import {
   assignColors,
   bandOf,
   bandRows,
+  barSvg,
+  firstSentence,
   fit,
   fitParts,
   buildBoard,
   countsText,
-  endedTaskIds,
   hoverText,
+  isReportTool,
   isSharedFresh,
   jitterOf,
   lineDelta,
+  livePlan,
   metaText,
   newRecord,
   newTurn,
   nestRows,
+  parseAgents,
   parseAppSession,
   parseAppSessions,
   parseBoardArgs,
@@ -37,7 +45,11 @@ import {
   phaseBar,
   phaseBarSvg,
   phaseOf,
+  planBar,
+  planChangeOf,
+  planProgress,
   progressOf,
+  progressText,
   projectFromGitDir,
   projectOf,
   readConfig,
@@ -56,13 +68,17 @@ import {
   unlistedEntries,
   unreadCount,
   urgentText,
-  withAgentCall,
-  withAgentDone,
-  withAgentId,
+  waitingText,
+  withAgents,
+  withEngineState,
+  withPlanChange,
   withSetting,
   withToolStart,
+  withTurnStart,
+  withWrap,
+  wrapOf,
 } from '../hooks/core'
-import type { BoardInput } from '../hooks/core'
+import type { BoardInput, ListedAgent } from '../hooks/core'
 import { STRINGS } from '../hooks/i18n'
 
 const T0 = 1_700_000_000_000
@@ -278,26 +294,10 @@ describe('tool calls', () => {
     expect(withToolStart(t, 'Bash', { command: 'npm test' }, T0).phase).toBe('verify')
   })
 
-  test('agents are counted from the Agent call to their completion', () => {
-    let t = withAgentCall(withToolStart(turn(), 'Agent', { description: 'Search the repo' }, T0), 'tu1')
-    t = withAgentCall(withToolStart(t, 'Agent', { description: 'Read docs' }, T0), 'tu2')
-    expect(t.agents.map(a => a.description)).toEqual(['Search the repo', 'Read docs'])
-
-    // A foreground agent finishes before its call resolves.
-    t = withAgentId(t, 'tu1', 'ag1', new Set(['ag1']))
-    // A background one finishes later.
-    t = withAgentId(t, 'tu2', 'ag2', new Set(['ag1']))
-    expect(t.agents.map(a => a.isDone)).toEqual([true, false])
-    t = withAgentDone(t, 'ag2')
-    expect(t.agents.map(a => a.isDone)).toEqual([true, true])
-  })
-
-  test('task notices name the subagents that ended', () => {
-    const text =
-      '<task-notification>\n<task-id>a98cc228365278041</task-id>\n<status>completed</status>\n</task-notification>\n' +
-      'and <task-notification><task-id>b2</task-id></task-notification> <task-id>loose</task-id>'
-    expect(endedTaskIds(text)).toEqual(['a98cc228365278041', 'b2'])
-    expect(endedTaskIds('nothing here')).toEqual([])
+  test("the task list's and the wrap-up's own calls are no action of the turn", () => {
+    expect([PLAN_TOOL, WRAP_TOOL, TODO_TOOL, 'Edit', 'Agent'].map(isReportTool)).toEqual([true, true, true, false, false])
+    // Starting a subagent is an action; who runs is the agent list's to say.
+    expect(withToolStart(turn(), 'Agent', { description: 'Search the repo' }, T0).agents).toEqual([])
   })
 
   test('a task notice carries the last turn on', () => {
@@ -997,5 +997,467 @@ describe('the app list', () => {
   test('a record carries its app id through parsing, and one without still parses', () => {
     expect(parseModRecord(JSON.stringify(record({ appId: 'local_abc' })))?.appId).toBe('local_abc')
     expect(parseModRecord(JSON.stringify(record()))?.appId).toBe(undefined)
+  })
+})
+
+/** One row built from a session's record and, unless told otherwise, a busy sessions file. */
+const rowOf = (r: ModRecord, over: Partial<BoardInput> = {}): BoardRow | undefined =>
+  buildBoard(input({ sessions: [entry({ status: 'busy' })], records: [r], ...over }))[0]
+
+describe('the task list', () => {
+  // As `update_plan` was seen called, the wording made neutral.
+  const FULL = {
+    intro: 'The probe is loaded; reading what it logged first.',
+    scope: 'continuation',
+    items: [
+      { content: 'Read the probe results', status: 'in_progress' },
+      { content: 'Wait for the screenshots', status: 'pending' },
+      { content: 'Write up the results', status: 'pending' },
+    ],
+    tool: PLAN_TOOL,
+    tool_use_id: 'toolu_01',
+  }
+  const call = (r: ModRecord, tool: string, args: unknown, answer: string | null = null): ModRecord => {
+    const change = planChangeOf(tool, args)
+    return change === null ? r : withPlanChange(r, change, answer)
+  }
+  const statuses = (r: ModRecord) => r.plan?.steps.map(st => st.status)
+  const listed = () => call(record({ turn: turn() }), PLAN_TOOL, FULL, 'Plan shown (3 steps).')
+
+  test('a full call replaces the list', () => {
+    const r = listed()
+    expect(statuses(r)).toEqual(['in_progress', 'pending', 'pending'])
+    expect(r.plan?.turnId).toBe('t1')
+    expect(planProgress(r.plan?.steps ?? [])).toEqual({ at: 1, total: 3, step: 'Read the probe results' })
+    const again = call(r, PLAN_TOOL, { items: [{ content: 'Only step', status: 'completed' }] }, 'Plan shown (1 steps).')
+    expect(again.plan?.steps).toEqual([{ content: 'Only step', status: 'completed' }])
+    expect(planProgress(again.plan?.steps ?? [])).toEqual({ at: 1, total: 1, step: null })
+  })
+
+  test('advance completes the step in progress and starts the next', () => {
+    const r = call(listed(), PLAN_TOOL, { advance: true }, 'Plan updated: step 2 of 3 is in progress.')
+    expect(statuses(r)).toEqual(['completed', 'in_progress', 'pending'])
+    const last = call(call(r, PLAN_TOOL, { advance: true }), PLAN_TOOL, { advance: true })
+    expect(statuses(last)).toEqual(['completed', 'completed', 'completed'])
+    expect(planProgress(last.plan?.steps ?? [])).toEqual({ at: 3, total: 3, step: null })
+  })
+
+  test('done and start mark steps counted from 1', () => {
+    const r = call(listed(), PLAN_TOOL, { done: [1], start: 2 }, 'Plan updated: step 2 of 3 is in progress.')
+    expect(statuses(r)).toEqual(['completed', 'in_progress', 'pending'])
+    expect(statuses(call(r, PLAN_TOOL, { done: [2, 3] }))).toEqual(['completed', 'completed', 'completed'])
+  })
+
+  test('an increment with no kept list leaves none', () => {
+    const none = record({ turn: turn() })
+    expect(call(none, PLAN_TOOL, { advance: true }, 'Plan updated: step 2 of 3 is in progress.').plan).toBe(null)
+    expect(call(none, PLAN_TOOL, { done: [1], start: 2 }).plan).toBe(null)
+    expect(livePlan(call(none, PLAN_TOOL, { advance: true }))).toBe(null)
+  })
+
+  test("the tool's answer corrects a step that drifted, and nothing else", () => {
+    // The kept list says step 2 is next; the app says it is at step 3.
+    const drifted = call(listed(), PLAN_TOOL, { advance: true }, 'Plan updated: step 3 of 3 is in progress.')
+    expect(statuses(drifted)).toEqual(['completed', 'completed', 'in_progress'])
+    // An answer that agrees, or says nothing of steps, changes nothing.
+    expect(statuses(call(listed(), PLAN_TOOL, { advance: true }, 'Plan updated.'))).toEqual(['completed', 'in_progress', 'pending'])
+    // Another count: the kept list is not the app's any more.
+    expect(call(listed(), PLAN_TOOL, { advance: true }, 'Plan updated: step 2 of 5 is in progress.').plan).toBe(null)
+    // The answer alone is never a list.
+    expect(call(record({ turn: turn() }), PLAN_TOOL, { advance: true }, 'Plan updated: step 2 of 3 is in progress.').plan).toBe(null)
+  })
+
+  test('a new turn keeps the list and shows none until a call touches it', () => {
+    const r = listed()
+    const ended: ModRecord = { ...r, turn: turn({ endedAt: T0 + MINUTE, toolCount: 2 }) }
+    const next = withTurnStart(ended, 't2', 'Now the next thing', T0 + 2 * MINUTE)
+    expect(next.turn?.id).toBe('t2')
+    expect(next.plan?.steps.length).toBe(3)
+    expect(livePlan(next)).toBe(null)
+    expect(rowOf(next)?.planTotal).toBe(0)
+    // An increment in the new turn moves the kept list on, and it shows again.
+    const moved = call(next, PLAN_TOOL, { advance: true }, 'Plan updated: step 2 of 3 is in progress.')
+    expect(livePlan(moved)?.turnId).toBe('t2')
+    expect(statuses(moved)).toEqual(['completed', 'in_progress', 'pending'])
+    // A turn carried on by a background task's notice takes its list along.
+    const carried = withTurnStart(ended, 't3', '<task-notification>done</task-notification>', T0 + 2 * MINUTE)
+    expect(livePlan(carried)?.turnId).toBe('t3')
+  })
+
+  test('TodoWrite is a list too; other tools and other arguments are not', () => {
+    const todos = { todos: [{ content: 'Fix the rounding', status: 'in_progress', activeForm: 'Fixing the rounding' }] }
+    expect(call(record({ turn: turn() }), TODO_TOOL, todos).plan?.steps).toEqual([{ content: 'Fix the rounding', status: 'in_progress' }])
+    expect(planChangeOf('TaskCreate', { subject: 'Fix the rounding', description: 'x' })).toBe(null)
+    expect(planChangeOf(PLAN_TOOL, { items: [] })).toBe(null)
+    expect(planChangeOf(PLAN_TOOL, { items: [{ content: 'x', status: 'unknown' }] })).toBe(null)
+    expect(planChangeOf(PLAN_TOOL, {})).toBe(null)
+    // No turn runs: nothing to show progress of.
+    expect(call(record(), PLAN_TOOL, FULL).plan).toBe(undefined)
+  })
+
+  test('a working row shows the list where its phase was', () => {
+    const r = call(listed(), PLAN_TOOL, { advance: true })
+    const row = rowOf({ ...r, turn: turn({ phase: 'implement', toolCount: 2 }) })
+    expect(row === undefined ? null : [row.planAt, row.planTotal, row.planStep]).toEqual([2, 3, 'Wait for the screenshots'])
+    expect(row === undefined ? null : progressOf(row, STRINGS.en, true)).toEqual({
+      text: ' 2/3',
+      barCells: 6,
+      step: ' Wait for the screenshots',
+      tail: '',
+    })
+    expect(row === undefined ? '' : progressText(progressOf(row, STRINGS.en, false))).toBe(' 2/3 Wait for the screenshots')
+    expect(row === undefined ? null : planBar(row)).toEqual({ filled: '■■', empty: '□' })
+    // One step per item, in the picture the phases use.
+    const svg = row === undefined ? null : barSvg(row)
+    expect(svg?.match(/<rect /g)?.length).toBe(3)
+    expect(svg?.match(/fill="#EF9F27"/g)?.length).toBe(2)
+    expect(svg?.includes('width="40" height="6"')).toBe(true)
+  })
+
+  test('a long list lights its share of eight steps', () => {
+    const steps = (at: number) =>
+      Array.from({ length: 20 }, (_, i) => ({
+        content: `Step ${i + 1}`,
+        status: i + 1 < at ? ('completed' as const) : i + 1 === at ? ('in_progress' as const) : ('pending' as const),
+      }))
+    const bar = (at: number) => {
+      const row = rowOf(record({ turn: turn(), plan: { steps: steps(at), turnId: 't1' } }))
+      return row === undefined ? null : planBar(row)
+    }
+    expect(bar(1)).toEqual({ filled: '■', empty: '□□□□□□□' })
+    expect(bar(10)).toEqual({ filled: '■■■■', empty: '□□□□' })
+    // Not full before the last item is reached.
+    expect(bar(19)).toEqual({ filled: '■■■■■■■', empty: '□' })
+    expect(bar(20)).toEqual({ filled: '■■■■■■■■', empty: '' })
+  })
+
+  test('a row without a list keeps its phase bar as it was', () => {
+    const stale = record({ turn: turn({ phase: 'implement' }), plan: { steps: [{ content: 'Old step', status: 'in_progress' }], turnId: 't0' } })
+    for (const r of [record({ turn: turn({ phase: 'implement' }) }), stale]) {
+      const row = rowOf(r)
+      expect(row === undefined ? null : planBar(row)).toBe(null)
+      expect(row === undefined ? null : phaseBar(row)).toEqual({ filled: '■■', empty: '□□' })
+      expect(row === undefined ? null : barSvg(row)).toBe(row === undefined ? '' : phaseBarSvg(row))
+      expect(row === undefined ? null : progressOf(row, STRINGS.en, true)).toEqual({ text: ' Build', barCells: 6 })
+      expect(row === undefined ? null : progressOf(row, STRINGS.en, false)).toEqual({ text: ' Build', barCells: 4 })
+    }
+  })
+})
+
+describe('the wrap-up', () => {
+  // As `wrap_up` was seen called, the wording made neutral.
+  const BLOCKED = {
+    recap: 'The probe is loaded and its automatic checks have results. The notices are not tested yet.',
+    ask: 'Have you pressed the three notice buttons?',
+    actions: [{ label: 'Pressed them' }, { label: 'Nothing happened' }],
+    blocked: true,
+    tool: WRAP_TOOL,
+    tool_use_id: 'toolu_02',
+  }
+  const PLAIN = {
+    recap: '探針實測完成，結果已寫進設計文件。專案程式碼沒有動。',
+    ask: 'Start the first batch?',
+    actions: [{ label: 'Start it' }],
+  }
+  const closed = (args: unknown, plan: ModRecord['plan'] = null): ModRecord => {
+    const wrap = wrapOf(WRAP_TOOL, args, T0 + MINUTE)
+    const r = record({ turn: turn({ toolCount: 3 }), plan })
+    const wrapped = wrap === null ? r : withWrap(r, wrap)
+    return { ...wrapped, turn: wrapped.turn === null ? null : { ...wrapped.turn, endedAt: T0 + MINUTE } }
+  }
+
+  test('a wrap-up is read into what the board needs', () => {
+    expect(wrapOf(WRAP_TOOL, BLOCKED, T0)).toEqual({
+      recap: BLOCKED.recap,
+      ask: BLOCKED.ask,
+      actions: ['Pressed them', 'Nothing happened'],
+      isBlocked: true,
+      at: T0,
+    })
+    expect(wrapOf(WRAP_TOOL, { recap: 'Done.' }, T0)).toEqual({ recap: 'Done.', ask: null, actions: [], isBlocked: false, at: T0 })
+    expect(wrapOf(WRAP_TOOL, { ask: 'No recap?' }, T0)).toBe(null)
+    expect(wrapOf('Edit', BLOCKED, T0)).toBe(null)
+    expect(firstSentence(BLOCKED.recap)).toBe('The probe is loaded and its automatic checks have results.')
+    expect(firstSentence(PLAIN.recap)).toBe('探針實測完成，結果已寫進設計文件。')
+    expect(firstSentence('Bumped core.ts to v1.2 and nothing else')).toBe('Bumped core.ts to v1.2 and nothing else')
+  })
+
+  test('a turn that closes blocked needs you, with its question as the reason', () => {
+    const r = closed(BLOCKED)
+    expect(stateOf(entry(), r, T0 + 2 * MINUTE, STUCK, 0)).toBe('waiting')
+    // Still waiting long after a finished row would have left.
+    expect(stateOf(entry(), { ...r, heartbeatAt: T0 + 60 * MINUTE }, T0 + 60 * MINUTE, STUCK, 0)).toBe('waiting')
+    const row = rowOf(r, { sessions: [entry()], now: T0 + 2 * MINUTE })
+    expect(row?.isBlocked).toBe(true)
+    expect(row === undefined ? '' : urgentText(row, STRINGS.en)).toBe('Have you pressed the three notice buttons?')
+    expect(sectionsOf(row === undefined ? [] : [row]).urgent.length).toBe(1)
+    // The app's own word on a session it calls idle does not take that back.
+    const app: AppSession = { sessionId: 'local_abc', title: 'Invoice export', cwd: '', pid: 1, live: true, isArchived: false, state: 'idle', lastActivityAt: T0, link: null, name: null, parentId: null }
+    expect(appStateOf(app, null, { ...r, heartbeatAt: T0 + 5 * MINUTE }, { now: T0 + 5 * MINUTE, stuckMs: STUCK, dismissedAt: 0, appAt: T0 + 5 * MINUTE })?.state).toBe('waiting')
+    // Another session hears of it like any other wait.
+    const told = transitions(new Map([['s1', 'running' as const]]), row === undefined ? [] : [row])
+    expect(told.map(t => t.kind)).toEqual(['waiting'])
+    expect(told[0] === undefined ? '' : waitingText(told[0].row, STRINGS['zh-TW'])).toBe('Have you pressed the three notice buttons?')
+    // Blocked with no question still waits for an answer.
+    const mute = rowOf(closed({ recap: 'Stopped here.', blocked: true }), { sessions: [entry()], now: T0 + 2 * MINUTE })
+    expect(mute === undefined ? '' : urgentText(mute, STRINGS.en)).toBe('waiting for your answer')
+  })
+
+  test('a question that does not block stays with the finished', () => {
+    const r = closed(PLAIN)
+    expect(stateOf(entry(), r, T0 + 2 * MINUTE, STUCK, 0)).toBe('done')
+    const row = rowOf(r, { sessions: [entry()], now: T0 + 2 * MINUTE })
+    expect(row?.state).toBe('done')
+    expect(row?.isBlocked).toBe(false)
+    expect(row?.ask).toBe('Start the first batch?')
+    expect(row?.recap).toBe('探針實測完成，結果已寫進設計文件。')
+    const sections = sectionsOf(row === undefined ? [] : [row])
+    expect([sections.urgent.length, sections.done.length]).toEqual([0, 1])
+    // The recap's first sentence closes the line shown under the pointer.
+    expect(row === undefined ? '' : hoverText(row, STRINGS.en)).toBe('took 1m · 探針實測完成，結果已寫進設計文件。')
+  })
+
+  test('an aborted turn is not blocked, and a running one not yet', () => {
+    const r = closed(BLOCKED)
+    const aborted: ModRecord = { ...r, turn: r.turn === null ? null : { ...r.turn, isAborted: true } }
+    expect(stateOf(entry(), aborted, T0 + 2 * MINUTE, STUCK, 0)).toBe(null)
+    const writing: ModRecord = { ...r, turn: r.turn === null ? null : { ...r.turn, endedAt: null } }
+    expect(stateOf(entry({ status: 'busy' }), writing, T0 + 2 * MINUTE, STUCK, 0)).toBe('running')
+  })
+
+  test("both clear when the session's next turn starts", () => {
+    for (const args of [BLOCKED, PLAIN]) {
+      const next = { ...withTurnStart(closed(args), 't2', 'Yes, go on', T0 + 3 * MINUTE), heartbeatAt: T0 + 3 * MINUTE }
+      expect(next.turn?.wrap ?? null).toBe(null)
+      expect(stateOf(entry({ status: 'busy' }), next, T0 + 3 * MINUTE, STUCK, 0)).toBe('running')
+      const row = rowOf(next, { now: T0 + 3 * MINUTE })
+      expect([row?.isBlocked, row?.ask, row?.recap]).toEqual([false, null, null])
+    }
+    // A turn carried on by a task notice is past its wrap-up too.
+    const carried = withTurnStart(closed(BLOCKED), 't2', '<task-notification>done</task-notification>', T0 + 3 * MINUTE)
+    expect(carried.turn?.wrap).toBe(null)
+  })
+
+  test("a wrap-up checks off the turn's task list", () => {
+    const steps = [
+      { content: 'One', status: 'completed' as const },
+      { content: 'Two', status: 'in_progress' as const },
+    ]
+    expect(closed(PLAIN, { steps, turnId: 't1' }).plan?.steps.map(st => st.status)).toEqual(['completed', 'completed'])
+    // A list an earlier turn left is not this turn's to close.
+    expect(closed(PLAIN, { steps, turnId: 't0' }).plan?.steps.map(st => st.status)).toEqual(['completed', 'in_progress'])
+  })
+})
+
+describe('the session says what it is doing', () => {
+  const working = () => record({ turn: turn({ toolCount: 1 }) })
+
+  for (const language of ['en', 'zh-TW'] as const) {
+    test(`each thing a session waits on has its words (${language})`, () => {
+      const s = STRINGS[language]
+      for (const reason of WAITING_REASONS) {
+        const row = rowOf(withEngineState(working(), 'waiting', reason, null, T0 + SECOND))
+        expect(row?.state).toBe('waiting')
+        expect(row === undefined ? '' : waitingText(row, s)).toBe(s.waitReasons[reason])
+      }
+      expect(new Set(WAITING_REASONS.map(reason => s.waitReasons[reason])).size).toBe(6)
+      // A reason from a later build shows as it is given.
+      const later = rowOf(withEngineState(working(), 'waiting', 'quota prompt', null, T0))
+      expect(later === undefined ? '' : waitingText(later, s)).toBe(s.waitFor('quota prompt'))
+    })
+  }
+
+  test('a permission dialog names the tool it asks about', () => {
+    const row = rowOf(withEngineState(working(), 'waiting', 'permission prompt', 'Bash', T0))
+    expect(row === undefined ? '' : waitingText(row, STRINGS.en)).toBe('waiting for approval: Bash')
+    const question = rowOf(withEngineState(working(), 'waiting', 'input needed', 'AskUserQuestion', T0))
+    expect(question === undefined ? '' : waitingText(question, STRINGS.en)).toBe('waiting for your answer')
+  })
+
+  test('the state turns waiting on and off', () => {
+    const waiting = withEngineState(working(), 'waiting', 'dialog open', null, T0 + SECOND)
+    expect(waiting.waiting).toEqual({ since: T0 + SECOND, tool: null, reason: 'dialog open' })
+    // The same wait under another name keeps when it began.
+    expect(withEngineState(waiting, 'waiting', 'input needed', null, T0 + 5 * SECOND).waiting?.since).toBe(T0 + SECOND)
+    for (const status of ['busy', 'idle'] as const) {
+      const after = withEngineState(waiting, status, null, null, T0 + 9 * SECOND)
+      expect(after.waiting).toBe(null)
+      expect(after.state).toEqual({ status, since: T0 + 9 * SECOND })
+    }
+  })
+
+  test('the record says whether it waits; the sessions file only where it changed later', () => {
+    const waiting = withEngineState(working(), 'waiting', 'permission prompt', 'Bash', T0 + SECOND)
+    // The sessions file trails: still busy, then waiting itself.
+    expect(stateOf(entry({ status: 'busy', statusUpdatedAt: T0 }), waiting, T0 + 2 * SECOND, STUCK, 0)).toBe('waiting')
+    expect(stateOf(entry({ status: 'busy', statusUpdatedAt: T0 + 3 * SECOND }), waiting, T0 + 4 * SECOND, STUCK, 0)).toBe('waiting')
+    // Answered: the record is busy again while the file still says waiting.
+    const answered = withEngineState(waiting, 'busy', null, null, T0 + 5 * SECOND)
+    expect(stateOf(entry({ status: 'waiting', statusUpdatedAt: T0 + SECOND }), answered, T0 + 6 * SECOND, STUCK, 0)).toBe('running')
+    // A wait the mod did not hear of: the file changed after the record did.
+    expect(stateOf(entry({ status: 'waiting', statusUpdatedAt: T0 + 8 * SECOND }), answered, T0 + 9 * SECOND, STUCK, 0)).toBe('waiting')
+    // The app's list, asked before the answer, does not bring the wait back.
+    const app: AppSession = { sessionId: 'local_abc', title: 'x', cwd: '', pid: 1, live: true, isArchived: false, state: 'needs_input', lastActivityAt: T0, link: null, name: null, parentId: null }
+    const at = { now: T0 + 6 * SECOND, stuckMs: STUCK, dismissedAt: 0 }
+    expect(appStateOf(app, null, answered, { ...at, appAt: T0 + 4 * SECOND })?.state).toBe('running')
+    // Asked after it, with nothing newer on file, the app's word stands.
+    expect(appStateOf(app, null, answered, { ...at, appAt: T0 + 6 * SECOND })?.state).toBe('waiting')
+  })
+
+  test('idle well after a running turn went quiet means its end was missed', () => {
+    const r = withEngineState(record({ turn: turn({ toolCount: 1, lastActivityAt: T0 }) }), 'idle', null, null, T0 + MINUTE)
+    expect(stateOf(null, r, T0 + MINUTE, STUCK, 0)).toBe(null)
+    expect(stateOf(null, withEngineState(r, 'busy', null, null, T0 + MINUTE), T0 + MINUTE, STUCK, 0)).toBe('running')
+  })
+
+  test('busy after the turn ended keeps the row working, while there is activity', () => {
+    // A workflow's agents are in no list: the engine's word is all there is.
+    const ended = record({ turn: turn({ toolCount: 1, endedAt: T0, lastActivityAt: T0 }) })
+    const busy = withEngineState(ended, 'busy', null, null, T0 - MINUTE)
+    expect(stateOf(null, busy, T0 + MINUTE, STUCK, 0)).toBe('running')
+    expect(stateOf(null, withEngineState(busy, 'idle', null, null, T0 + MINUTE), T0 + MINUTE, STUCK, 0)).toBe('done')
+    expect(stateOf(null, { ...busy, heartbeatAt: T0 + 11 * MINUTE }, T0 + 11 * MINUTE, STUCK, 0)).toBe('done')
+  })
+})
+
+describe('subagents', () => {
+  // As `$.agent.list()` was seen answering, the wording made neutral.
+  const listed = (id: string, over: Partial<ListedAgent> & Record<string, unknown> = {}) => ({
+    id,
+    type: 'general-purpose',
+    kind: 'local_agent',
+    status: 'running',
+    taskStatus: 'running',
+    label: 'Review the backend',
+    description: 'Review the backend',
+    hasRow: true,
+    ...over,
+  })
+  const NONE: ReadonlySet<string> = new Set()
+
+  test('the agent list parses into what the board needs', () => {
+    expect(parseAgents([listed('a1'), listed('a2', { parentId: 'a1', label: 'Reading\nthe order flow' }), { id: 'x' }, null])).toEqual([
+      { id: 'a1', parentId: null, status: 'running', description: 'Review the backend', label: 'Review the backend' },
+      { id: 'a2', parentId: 'a1', status: 'running', description: 'Review the backend', label: 'Reading\nthe order flow' },
+    ])
+    expect(parseAgents(undefined)).toEqual([])
+  })
+
+  test('an agent appears, moves and completes', () => {
+    const started = withAgents(turn(), parseAgents([listed('a1')]), NONE, T0 + 3 * SECOND)
+    expect(started.agents).toEqual([
+      { id: 'a1', description: 'Review the backend', agentId: 'a1', isDone: false, parentId: null, status: 'running', label: 'Review the backend' },
+    ])
+    // Its appearing is activity; the same list again changes nothing, not even the object.
+    expect(started.lastActivityAt).toBe(T0 + 3 * SECOND)
+    expect(withAgents(started, parseAgents([listed('a1')]), NONE, T0 + 6 * SECOND)).toBe(started)
+    const moved = withAgents(started, parseAgents([listed('a1', { label: 'Reading the order flow' })]), NONE, T0 + 9 * SECOND)
+    expect([moved.agents[0]?.label, moved.lastActivityAt]).toEqual(['Reading the order flow', T0 + 9 * SECOND])
+    const ended = withAgents(moved, parseAgents([listed('a1', { status: 'completed', taskStatus: 'completed' })]), NONE, T0 + 12 * SECOND)
+    expect(ended.agents.map(a => [a.status, a.isDone])).toEqual([['completed', true]])
+    for (const status of ['failed', 'killed', 'idle']) {
+      expect(withAgents(moved, parseAgents([listed('a1', { status })]), NONE, T0).agents[0]?.isDone).toBe(true)
+    }
+    // Dropped from the list altogether: done.
+    expect(withAgents(moved, [], NONE, T0).agents.map(a => a.isDone)).toEqual([true])
+  })
+
+  test("an earlier turn's agents are left out", () => {
+    const now = parseAgents([listed('old', { status: 'completed' }), listed('a1')])
+    expect(withAgents(turn(), now, new Set(['old']), T0).agents.map(a => a.id)).toEqual(['a1'])
+  })
+
+  test('a nested agent names its parent, and the count is of those the main loop started', () => {
+    const t = withAgents(turn({ toolCount: 1 }), parseAgents([listed('a1'), listed('a2', { parentId: 'a1', description: 'Read the tests' })]), NONE, T0)
+    const row = rowOf(record({ turn: t }))
+    expect(row?.agents.map(a => [a.id, a.parentId, a.isDone])).toEqual([
+      ['a1', null, false],
+      ['a2', 'a1', false],
+    ])
+    expect([row?.agentsDone, row?.agentsTotal]).toEqual([0, 1])
+    expect(row === undefined ? '' : progressOf(row, STRINGS.en, true).text).toBe('Running · agents 0/1')
+  })
+
+  test('a pending agent keeps a finished turn running, and its label takes the action line', () => {
+    const t = withAgents(
+      turn({ toolCount: 1, recent: [{ at: T0, label: 'Read core.ts' }] }),
+      parseAgents([listed('a1', { label: 'Reading the order flow' })]),
+      NONE,
+      T0,
+    )
+    const ended = record({ turn: { ...t, endedAt: T0 + SECOND } })
+    expect(stateOf(entry(), ended, T0 + MINUTE, STUCK, 0)).toBe('running')
+    const row = rowOf(ended, { sessions: [entry()], now: T0 + MINUTE })
+    expect(row === undefined ? '' : actionText(row, STRINGS.en)).toBe('agent: Reading the order flow')
+    expect(row === undefined ? '' : actionText(row, STRINGS['zh-TW'])).toBe('代理：Reading the order flow')
+    // While the main loop does other things, its own latest action shows.
+    const busy = rowOf(record({ turn: t }), { now: T0 + MINUTE })
+    expect(busy === undefined ? '' : actionText(busy, STRINGS.en)).toBe('Read core.ts (1m ago)')
+    // Once the agent completes, the turn is finished.
+    const done = withAgents({ ...t, endedAt: T0 + SECOND }, parseAgents([listed('a1', { status: 'completed' })]), NONE, T0 + 2 * SECOND)
+    expect(stateOf(entry(), record({ turn: done }), T0 + MINUTE, STUCK, 0)).toBe('done')
+    // The notice that wakes the session carries the turn on either way.
+    expect(startTurn(done, 't2', '<task-notification>done</task-notification>', T0 + MINUTE).toolCount).toBe(1)
+  })
+
+  test('an agent kept by an earlier version is matched by its agent id', () => {
+    const old = turn({ agents: [{ id: 'toolu_1', description: 'Review the backend', agentId: 'a1', isDone: false }] })
+    const now = withAgents(old, parseAgents([listed('a1', { status: 'completed' })]), NONE, T0)
+    expect(now.agents.map(a => [a.id, a.isDone])).toEqual([['a1', true]])
+  })
+})
+
+describe('a record written by an earlier version', () => {
+  // No app id, state, plan or wrap-up; agents as the Agent call bookkeeping left them.
+  const OLD = JSON.stringify({
+    v: 1,
+    sessionId: 's1',
+    cwd: 'D:\\Code\\erp',
+    project: 'erp',
+    branch: null,
+    startedAt: T0,
+    heartbeatAt: T0,
+    endedAt: null,
+    waiting: null,
+    turn: {
+      id: 't1',
+      text: 'Add the invoice export',
+      startedAt: T0,
+      endedAt: null,
+      isAborted: false,
+      lastActivityAt: T0,
+      toolCount: 2,
+      phase: 'implement',
+      recent: [{ at: T0, label: 'Edit core.ts' }],
+      agents: [
+        { id: 'toolu_1', description: 'Search the repo', agentId: 'a1', isDone: true },
+        { id: 'toolu_2', description: 'Read docs', agentId: null, isDone: false },
+      ],
+      added: 3,
+      removed: 1,
+    },
+  })
+
+  test('still parses and draws as it did', () => {
+    const r = parseModRecord(OLD)
+    const row = r === null ? undefined : rowOf(r)
+    expect(row?.state).toBe('running')
+    expect([row?.planTotal, row?.ask, row?.recap, row?.isBlocked]).toEqual([0, null, null, false])
+    expect(row === undefined ? null : phaseBar(row)).toEqual({ filled: '■■', empty: '□□' })
+    expect(row === undefined ? null : progressOf(row, STRINGS.en, true)).toEqual({ text: ' Build · agents 1/2', barCells: 6 })
+    expect(row === undefined ? '' : actionText(row, STRINGS.en)).toBe('Edit core.ts (just now)')
+    expect(row?.agents.map(a => [a.id, a.parentId, a.label, a.status])).toEqual([
+      ['a1', null, 'Search the repo', null],
+      ['toolu_2', null, 'Read docs', null],
+    ])
+  })
+
+  test('its dialog is known as before: at once from the record, until the sessions file moves on', () => {
+    const r = parseModRecord(OLD)
+    const asking: ModRecord | null = r === null ? null : { ...r, waiting: { since: T0 + SECOND, tool: 'Bash' } }
+    expect(stateOf(entry({ status: 'busy' }), asking, T0 + 2 * SECOND, STUCK, 0)).toBe('waiting')
+    expect(stateOf(entry({ status: 'busy', statusUpdatedAt: T0 + 3 * SECOND }), asking, T0 + 4 * SECOND, STUCK, 0)).toBe('running')
+    const row = asking === null ? undefined : rowOf(asking, { now: T0 + 2 * SECOND })
+    expect(row === undefined ? '' : waitingText(row, STRINGS.en)).toBe('waiting for approval: Bash')
   })
 })

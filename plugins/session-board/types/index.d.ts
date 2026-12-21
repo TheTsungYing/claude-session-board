@@ -29,15 +29,69 @@ export type RowState = 'waiting' | 'failed' | 'running' | 'stuck' | 'done' | 'of
 /** A session's mark in the desktop app's sidebar. */
 export type AppState = 'needs_input' | 'failed' | 'working' | 'unread' | 'idle'
 
-/** One subagent the main loop started with the Agent tool. */
+/** Where a subagent's loop stands, as `$.agent.list()` words it; kept as a string so a later build's word still parses. */
+export type AgentStatus = 'pending' | 'running' | 'waiting' | 'idle' | 'completed' | 'failed' | 'killed'
+
+/**
+ * One subagent of the turn, as `$.agent.list()` gave it. The first four
+ * fields are the shape every version reads; a record written before the
+ * agent list was read has only those, `id` then being the Agent call's
+ * tool_use_id.
+ */
 export type AgentRecord = {
-  /** The Agent call's tool_use_id. */
+  /** The agent's id. */
   id: string
+  /** The Agent call's own few words on the task. */
   description: string
-  /** From the Agent call's result; null until it resolves. */
+  /** The agent's id again, for sessions on a version that keyed agents by their Agent call. */
   agentId: string | null
+  /** Its loop no longer runs: completed, failed, killed, or gone from the list. */
   isDone: boolean
+  /** The agent whose loop started it; null when the main loop did. */
+  parentId?: string | null
+  status?: AgentStatus | string
+  /** Its latest progress summary, else its description; one line, cut short. */
+  label?: string
 }
+
+/** One step of a session's task list. */
+export type PlanStep = {
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+}
+
+/**
+ * A session's task list, as its `update_plan` (or `TodoWrite`) calls left it.
+ * It is kept across turns, since a later call may only move it on, and shown
+ * as progress only while `turnId` is the session's turn.
+ */
+export type PlanRecord = {
+  steps: PlanStep[]
+  /** The turn whose call last wrote or moved the list. */
+  turnId: string
+}
+
+/** How a turn closed, from its `wrap_up` call. */
+export type WrapRecord = {
+  /** What is now true and where it stands; one line, cut short. */
+  recap: string
+  /** The one question left to the user, if any. */
+  ask: string | null
+  /** The labels of the answers offered. */
+  actions: string[]
+  /** The session's work stops until the user answers. */
+  isBlocked: boolean
+  at: number
+}
+
+/** What a session waits on, as `session.state` words it. */
+export type WaitingFor =
+  | 'permission prompt'
+  | 'input needed'
+  | 'dialog open'
+  | 'goal proposal'
+  | 'sandbox request'
+  | 'worker request'
 
 /** One turn of the main loop, as the session writing it saw it. */
 export type TurnRecord = {
@@ -47,22 +101,27 @@ export type TurnRecord = {
   startedAt: number
   endedAt: number | null
   isAborted: boolean
-  /** The last tool call's start or end, main loop or subagent; the turn's start before any. */
+  /** The last tool call's start or end, main loop or subagent, or a subagent's last change; the turn's start before any. */
   lastActivityAt: number
-  /** Main-loop tool calls so far. A turn with none is a plain answer, not work worth showing. */
+  /** Main-loop tool calls so far, the task list's and the wrap-up's own left out. A turn with none is a plain answer, not work worth showing. */
   toolCount: number
   phase: Phase | null
   /** The latest actions, oldest first, capped. */
   recent: { at: number; label: string }[]
+  /** The subagents this turn started, nested ones included. */
   agents: AgentRecord[]
   /** Lines added and removed by Edit and Write, subagents' included. */
   added: number
   removed: number
+  /** Absent until the turn calls `wrap_up`, and in a record written before the field existed. */
+  wrap?: WrapRecord | null
 }
 
 /**
  * What a session running this mod writes to
- * `~/.claude/session-board/<sessionId>.json`.
+ * `~/.claude/session-board/<sessionId>.json`. Fields added after the first
+ * version are optional: a record without them still parses, and a session on
+ * an earlier version reads past them.
  */
 export type ModRecord = {
   v: 1
@@ -76,8 +135,13 @@ export type ModRecord = {
   heartbeatAt: number
   /** Set when the session ends or is cleared. */
   endedAt: number | null
-  /** A permission or question dialog open now (classic.PermissionRequest). */
-  waiting: { since: number; tool: string } | null
+  /**
+   * Set while the session waits on its user (`session.state`): since when,
+   * the tool a permission dialog asks about (classic.PermissionRequest) and
+   * what it waits on. A record written before `session.state` was hooked has
+   * a tool and no reason.
+   */
+  waiting: { since: number; tool: string | null; reason?: WaitingFor | string | null } | null
   turn: TurnRecord | null
   /**
    * The desktop app's id for this session (`local_<uuid>`), which its session
@@ -85,6 +149,14 @@ export type ModRecord = {
    * in a session the app does not host.
    */
   appId?: string | null
+  /**
+   * What the engine last said the session is doing (`session.state`) and
+   * when. Absent in a record written before the field existed: the sessions
+   * file then says.
+   */
+  state?: { status: 'busy' | 'waiting' | 'idle'; since: number } | null
+  /** The task list; absent before the session's first one. */
+  plan?: PlanRecord | null
 }
 
 /**
@@ -139,10 +211,25 @@ export type BoardRow = {
   state: RowState
   /** Done, and the desktop app marks it unread: it stays listed until looked at. */
   isUnread: boolean
-  /** Why it waits: the tool a dialog asks about, or the sessions file's reason. */
+  /** Why it waits: the tool a dialog asks about, or the reason the session or its sessions file gives. */
   waitingTool: string | null
   waitingFor: string | null
+  /** Its turn closed on a question it cannot go on without. */
+  isBlocked: boolean
+  /** The question its finished turn left, whether or not it blocks. */
+  ask: string | null
+  /** The first sentence of its finished turn's recap. */
+  recap: string | null
   phase: Phase | null
+  /**
+   * The task list of a working row: the step in progress counted from 1 (the
+   * steps completed when none is), how many there are, and that step's text.
+   * `planTotal` 0 when the turn has no list: the phase then shows.
+   */
+  planAt: number
+  planTotal: number
+  planStep: string | null
+  /** Of the subagents the main loop started. */
   agentsDone: number
   agentsTotal: number
   /** Running: since the turn began; done: how long the turn took. */
@@ -163,8 +250,14 @@ export type BoardRow = {
   name: string | null
   hasMod: boolean
   recent: string[]
-  agents: { description: string; isDone: boolean }[]
-  /** Running or stuck: the latest main-loop action, and whole minutes since it began. */
+  /** The turn's subagents, nested ones under `parentId`. */
+  agents: { id: string; parentId: string | null; description: string; label: string; status: string | null; isDone: boolean }[]
+  /**
+   * Running or stuck: the latest main-loop action, and whole minutes since it
+   * began; or what a running subagent says it is doing (`isAgentAction`, no
+   * minutes) while the main loop only waits for it.
+   */
+  isAgentAction: boolean
   action: string | null
   actionMin: number | null
 }

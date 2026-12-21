@@ -1,4 +1,4 @@
-import type { BandDetail, BandMode, Language, Phase } from '../types'
+import type { BandDetail, BandMode, Language, Phase, WaitingFor } from '../types'
 
 export type Strings = {
   paneTitle: string
@@ -26,6 +26,9 @@ export type Strings = {
   waitApprove: (tool: string) => string
   waitAnswer: string
   waitInput: string
+  /** What `session.state` says a session waits on, in words. */
+  waitReasons: Record<WaitingFor, string>
+  /** A reason this version has no words for, as given. */
   waitFor: (reason: string) => string
   /** Why a failed session needs you. */
   failed: string
@@ -48,6 +51,8 @@ export type Strings = {
   toastFailed: (title: string) => string
   /** The latest action and when it began. */
   actionAt: (action: string, when: string) => string
+  /** What a running subagent says it is doing, in the latest action's place. */
+  agentAction: (label: string) => string
   /** The band. */
   needYouMany: (n: number) => string
   workingCount: (n: number) => string
@@ -91,6 +96,14 @@ const en: Strings = {
   waitApprove: tool => `waiting for approval: ${tool}`,
   waitAnswer: 'waiting for your answer',
   waitInput: 'waiting for your input',
+  waitReasons: {
+    'permission prompt': 'waiting for approval',
+    'input needed': 'waiting for your input',
+    'dialog open': 'a dialog is waiting for you',
+    'goal proposal': 'waiting for you to confirm the goal',
+    'sandbox request': 'waiting for approval to leave the sandbox',
+    'worker request': 'an agent is waiting for approval',
+  },
   waitFor: reason => `waiting: ${reason}`,
   failed: 'stopped on an error',
   steps: { explore: 'Explore', implement: 'Build', verify: 'Verify', wrapup: 'Wrap up' },
@@ -107,6 +120,7 @@ const en: Strings = {
   toastDone: title => `“${title}” finished`,
   toastFailed: title => `“${title}” stopped on an error`,
   actionAt: (action, when) => `${action} (${when})`,
+  agentAction: label => `agent: ${label}`,
   needYouMany: n => `${n} sessions need you`,
   workingCount: n => `${n} in progress`,
   doneCount: n => `${n} done`,
@@ -146,6 +160,14 @@ const zhTW: Strings = {
   waitApprove: tool => `等你授權：${tool}`,
   waitAnswer: '等你回答',
   waitInput: '等你輸入',
+  waitReasons: {
+    'permission prompt': '等你授權',
+    'input needed': '等你輸入',
+    'dialog open': '有對話框等你處理',
+    'goal proposal': '等你確認目標',
+    'sandbox request': '等你授權離開沙箱',
+    'worker request': '代理等你授權',
+  },
   waitFor: reason => `等你：${reason}`,
   failed: '執行失敗',
   steps: { explore: '探索', implement: '實作', verify: '驗證', wrapup: '收尾' },
@@ -162,6 +184,7 @@ const zhTW: Strings = {
   toastDone: title => `「${title}」完成了`,
   toastFailed: title => `「${title}」執行失敗`,
   actionAt: (action, when) => `${action}（${when}）`,
+  agentAction: label => `代理：${label}`,
   needYouMany: n => `${n} 個 session 需要你`,
   workingCount: n => `${n} 進行中`,
   doneCount: n => `${n} 完成`,
