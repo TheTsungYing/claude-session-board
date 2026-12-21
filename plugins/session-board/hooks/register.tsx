@@ -392,10 +392,14 @@ export const register: Register = (on, options) => {
       }
     }
     // The app's list leaves out the session that asks, so each session asks
-    // about itself apart, and seldom: between asks the kept answer stands in
-    // without its state, which the session's own record and sessions file give.
-    const askSelf = async (at: number): Promise<AppSession | null> => {
-      const isDue = selfApp === null || at >= selfDueAt
+    // about itself apart. For its own board that is seldom: between asks the
+    // kept answer stands in without its state, which the session's own
+    // record and sessions file give. The session about to ask for the list
+    // asks now (`isSharing`): the row it adds is what every other session
+    // reads of it, and with no state there its unread or failed mark is lost
+    // to them, and a session that finished long ago and unread drops off.
+    const askSelf = async (at: number, isSharing: boolean): Promise<AppSession | null> => {
+      const isDue = isSharing || selfApp === null || at >= selfDueAt
       const fresh = isDue ? parseAppSession(await ask('get_session', { session_id: 'self' })) : null
       if (fresh !== null) {
         selfApp = fresh
@@ -428,9 +432,11 @@ export const register: Register = (on, options) => {
         const isFollowUp = followAt !== null && at >= followAt
         if (at >= appDueAt || isFollowUp) {
           const jitter = jitterOf(record?.sessionId ?? '')
-          const self = await askSelf(at)
-          const shared = await readShared()
-          if (isSharedFresh(shared, at) && !(isFollowUp && readAskAt(seen, shared.at) !== null)) {
+          const onDisk = await readShared()
+          const shared = isSharedFresh(onDisk, at) && !(isFollowUp && readAskAt(seen, onDisk.at) !== null) ? onDisk : null
+          // Where the app cannot be asked at all, asking about this session each time gains nothing.
+          const self = await askSelf(at, shared === null && appFailures < APP_FAILURES)
+          if (shared !== null) {
             // Another session asked not long ago: its answer, with this session added, is the list.
             app = appSessionsOf(shared.sessions, self)
             appAt = shared.at

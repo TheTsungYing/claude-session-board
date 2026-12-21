@@ -898,8 +898,8 @@ test("the desktop app's session list is the board's source", async ($, on) => {
   await clock.advance(ASK)
   expect(status.at(-1)).toBe('❌1')
   expect(toasts).toEqual(['“Invoice export” stopped on an error'])
-  // This session is asked about once; its row is kept from then on.
-  expect(app.calls.filter(call => call.endsWith('/get_session')).length).toBe(1)
+  // This session is asked about with each ask for the list, so the row it shares carries its mark: twice by now.
+  expect(app.calls.filter(call => call.endsWith('/get_session')).length).toBe(2)
   // Once per change.
   await clock.advance(ASK)
   expect(toasts.length).toBe(1)
@@ -1630,4 +1630,35 @@ test('the finished section names a project once a group, and opened heads each p
   expect(await firstOf('done-local_c')).toEqual(['└', '●', 'Top notes', '', 'Go', '120m ago'])
   expect((await heads()).sort()).toEqual(['head-local_k1', 'head-local_x'])
   await ui.unmount()
+})
+
+test('the session that asks for the list shares its own row with its mark, each time it asks', async ($, on) => {
+  const { clock, files, app } = world(on)
+  // Finished and not looked at: what the other sessions' boards list it by.
+  app.self = { ...SELF, state: 'unread' }
+  app.list = [listed('other', { title: 'Price list', state: 'working' })]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const own = () => {
+    const list = JSON.parse(files.get(SHARED)?.text ?? '{}') as { at: number; sessions: { sessionId: string; state: string | null }[] }
+    return { at: list.at, state: list.sessions.find(one => one.sessionId === 'local_self')?.state }
+  }
+  const first = own()
+  expect(first.state).toBe('unread')
+
+  // Asked again, long before it would ask about itself alone: the row it shares still says so.
+  await clock.advance(ASK)
+  expect(asks(app.calls)).toBe(2)
+  const second = own()
+  expect(second.at > first.at).toBe(true)
+  expect(second.state).toBe('unread')
+
+  // And follows the app once it is looked at.
+  app.self = { ...SELF, state: 'idle' }
+  await clock.advance(ASK)
+  expect(asks(app.calls)).toBe(3)
+  expect(own().state).toBe('idle')
+  // One ask about itself for each ask for the list, no more.
+  expect(app.calls.filter(call => call.endsWith('/get_session')).length).toBe(3)
 })

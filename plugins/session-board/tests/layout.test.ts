@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import type { AppSession, BoardRow, Language } from '../types'
+import type { AppSession, BoardRow, Language, ModRecord } from '../types'
 import type { Group, Tags } from '../hooks/core'
 import {
   AGENT_LINES,
@@ -814,6 +814,96 @@ describe('the project on a finished line', () => {
         expect(line.place.startsWith('erp')).toBe(false)
       }
     }
+  })
+})
+
+describe("a finished child of the pane's own session, left unread", () => {
+  /** How long ago each finished, and whether it was looked at since. */
+  const AGES: Record<string, [number, boolean]> = {
+    'Fresh top': [4, true],
+    'Old child': [189, true],
+    'Mast read': [20, false],
+    'Mast old': [183, true],
+  }
+  const apps = (child: Partial<AppSession> = {}) => [
+    // The pane's own session, between turns: no row, and the parent of one that finished long ago.
+    app('self', { title: 'Orchestrate', state: 'idle' }),
+    app('c', { title: 'Old child', state: 'unread', parentId: 'local_self', ...child }),
+    app('t', { title: 'Fresh top', state: 'unread' }),
+    app('m', { title: 'Mast', state: 'idle' }),
+    app('m1', { title: 'Mast read', state: 'unread', parentId: 'local_m' }),
+    app('m2', { title: 'Mast old', state: 'unread', parentId: 'local_m' }),
+  ]
+  const aged = (rows: BoardRow[]) => rows.map(r => ({ ...r, sinceMin: AGES[r.title]?.[0] ?? 0, isUnread: AGES[r.title]?.[1] ?? false }))
+  const heading = (rows: BoardRow[], isOpen: boolean) => {
+    const { done, folded } = sectionsOf(rows)
+    return doneHeading(done.length, done.filter(r => r.isUnread).length, isOpen, STRINGS['zh-TW'], folded.length).text
+  }
+
+  test('is under the header that stands for that session, opened, and behind the toggle, folded', () => {
+    const rows = aged(boardOf(apps(), 'local_self'))
+    const { done, fresh } = sectionsOf(rows)
+    // Folded: only the one that finished lately shows; the heading counts all four, three unread.
+    expect(drawnOf(latestFirst(groupsOf(fresh)))).toEqual([[null, '0 Fresh top']])
+    expect(heading(rows, false)).toBe('已完成 4 · 3 未讀 ▸')
+    // Opened: the old child under its parent's header, marked as the pane's own.
+    const groups = latestFirst(groupsOf(done))
+    expect(drawnOf(groups)).toEqual([[null, '0 Fresh top'], ['Mast', '1 Mast read', '1 Mast old'], ['Orchestrate', '1 Old child']])
+    expect(groups[2]?.header).toEqual({ parentId: 'local_self', title: 'Orchestrate', isSelf: true })
+    expect(groups[2]?.rows[0]?.row.isUnread).toBe(true)
+    expect(heading(rows, true)).toBe('已完成 4 · 3 未讀 ▾')
+    // The same in a pane that is not the parent's, but for the mark.
+    const elsewhere = aged(boardOf(apps(), 'local_t'))
+    expect(drawnOf(latestFirst(groupsOf(sectionsOf(elsewhere).done)))).toEqual([['Mast', '1 Mast read', '1 Mast old'], ['Orchestrate', '1 Old child']])
+  })
+
+  test('is lost to every board when the list it is read from carries no mark for it', () => {
+    // What the session that asked for the list used to write for itself between its asks about itself.
+    const record: ModRecord = {
+      v: 1,
+      sessionId: 'cc-c',
+      appId: 'local_c',
+      cwd: 'D:\\Code\\erp',
+      project: 'erp',
+      branch: null,
+      startedAt: T0 - 200 * MINUTE,
+      heartbeatAt: T0,
+      endedAt: null,
+      waiting: null,
+      state: { status: 'idle', since: T0 - 189 * MINUTE },
+      turn: {
+        id: 't1',
+        text: 'Work',
+        startedAt: T0 - 195 * MINUTE,
+        endedAt: T0 - 189 * MINUTE,
+        isAborted: false,
+        lastActivityAt: T0 - 189 * MINUTE,
+        toolCount: 41,
+        phase: 'wrapup',
+        recent: [],
+        agents: [],
+        added: 0,
+        removed: 0,
+      },
+    }
+    const board = (child: Partial<AppSession>) =>
+      buildBoard({
+        app: apps(child),
+        appAt: T0,
+        selfAppId: 'local_self',
+        sessions: null,
+        records: [record],
+        alive: null,
+        selfId: 'self',
+        now: T0,
+        stuckMs: 10 * MINUTE,
+        dismissedAt: 0,
+      })
+    const child = (rows: BoardRow[]) => rows.filter(r => r.title === 'Old child').map(r => [r.state, r.isUnread, r.sinceMin])
+    // With the app's mark it stays listed, however long ago it finished.
+    expect(child(board({ state: 'unread' }))).toEqual([['done', true, 189]])
+    // With none, only its record speaks, and that knows nothing of unread: past half an hour it is off the board.
+    expect(child(board({ state: null, live: null }))).toEqual([])
   })
 })
 
