@@ -30,23 +30,23 @@ Then open a new session.
 
 ## What you get
 
-**The board** (`/board`, or **Board** on the band): a pane beside the chat that lists the other sessions in three sections.
+**The board** (`/board`, or **Board** on the band): a pane beside the chat that lists the other sessions in three sections, each headed by its name and how many it holds (`In progress 3`). The headings carry the only state colors besides a row's own reason: red for Needs you, amber for In progress, none for Finished.
 
 - **Needs you**: sessions waiting on an approval, a question or your input, sessions that stopped on an error, and sessions whose turn closed on a question they cannot go on without. Each shows why, in red, on a line of its own (`waiting for approval: Bash`).
-- **In progress**: running sessions, with how long they have been at it, their progress and their latest action (`Edit core.ts (just now)`). A session with no new tool call for 10 minutes shows as stuck, in yellow. One whose mod stopped sending a heartbeat for 2 minutes shows as offline.
-- **Finished**: folded by default. A finished session stays for 30 minutes, or until you look at it when the desktop app still marks it unread, and leaves when it starts again. A turn that used no tools (a quick question, a slash command) is not listed. **× Clear** removes the finished rows for every session. A turn that ended on a question that does not block shows the question beside the project name.
+- **In progress**: running sessions, with how long they have been at it and their progress. A session that shows a task-list step takes two lines; one without a task list, or stuck, adds its latest action on a third (`Edit core.ts (just now)`). A session with no new tool call for 10 minutes shows as stuck, in yellow. One whose mod stopped sending a heartbeat for 2 minutes shows as offline.
+- **Finished**: each session is one line: its title, its project where the group has not named it already, and when it finished. Folded, the section lists the sessions you have not looked at yet that finished within the last 60 minutes, marked by a dot and an undimmed title. The heading's toggle (`Finished 5 · 4 unread ▸`) opens it to every finished session as one list, the group with the latest finish first: the ones you have looked at, and unread ones older than that, which keep their dot and still count as unread. Pressing **Go** on an unread one clears it there at once, and the app is asked a few seconds later whether it agrees. A finished session stays for 30 minutes, or until you look at it when the desktop app still marks it unread, and leaves when it starts again. A turn that used no tools (a quick question, a slash command) is not listed. **× Clear** removes the finished rows for every session. A turn that ended on a question that does not block shows the question on hover; on the terminal, which has no hover, on a second line.
 
-Child sessions sit under the session that started them, indented two cells a level and led by a dim `└`, two levels at most. When the parent is not in the same section, because it is idle and off the board or listed in another section, its title stands as one dim line above its children, which sit together under it.
+Child sessions sit under the session that started them, indented two cells a level and led by a dim `└`, two levels at most. When the parent is not in the same section, because it is idle and off the board or listed in another section, its title stands as one dim line above its children, which sit together under it. A group names its project once, in the project's color: on that line after the title when its rows share one project, otherwise on the group's first row (on its second line while it works, after its title once it has finished). A row under it repeats the project only when it is in a different one. A parent is drawn once per section: as that dim line, or as its own row with its children under it.
 
 Progress is the session's task list when it keeps one: `2/5` and the current step, with a bar of one step per item (up to five; a longer list is one bar lit by its share). A session without a task list shows a four-step phase instead: Explore › Build › Verify › Wrap up, read from its tool calls. There is no percentage and no time estimate.
 
-Every project keeps one color, shared by all sessions. The branch shows when a project has more than one session on the board. The session the pane belongs to is listed under In progress, marked `here`, while it runs, and never under Needs you. Terminal sessions are marked `terminal`.
+Every project keeps one color, shared by all sessions. The branch shows on a row only when sessions of the same project on the board are on different branches; otherwise it is on the hover line. The session the pane belongs to has no row of its own, whatever it is doing: it is the one on screen. When it started sessions that are on the board, its title stands above them as their dim header, marked `here`. Terminal sessions are marked `terminal`.
 
-Hover a session for **Go**, the branch, lines changed, time taken, the phase steps, its running subagents and, for a finished one, the first line of its summary.
+Hover a session for **Go**, its latest action where the row does not already show it, the branch, lines changed, time taken, the phase steps, its running subagents and, for a finished one, its project, its question and the first line of its summary. The terminal has no hover: every working row keeps its latest action there.
 
 **Go** switches the desktop app to that session.
 
-**The band**: a line above the prompt about the other sessions, so you notice one needs you without opening the board.
+**The band**: a line above the prompt about the other sessions, so you notice one needs you without opening the board. Its counts never include the session you are in.
 
 - By default it shows only when another session needs you (waiting, failed or stuck), with **Go**. Two or more read `2 sessions need you`, with **Board**.
 - It can show always (with a count, or `No other session is working`) or never. It can also show more: the counts, or up to four rows with their progress.
@@ -59,7 +59,7 @@ Hover a session for **Go**, the branch, lines changed, time taken, the phase ste
 🔴1 ❌1 🟡2 ⚠️1 🟢1 ⚪1
 ```
 
-🔴 needs you · ❌ failed · 🟡 running · ⚠️ stuck · 🟢 finished · ⚪ offline. The session you are in is not counted as needing you.
+🔴 needs you · ❌ failed · 🟡 running · ⚠️ stuck · 🟢 finished · ⚪ offline. The session you are in is counted while it runs, is stuck or has finished, though the board does not list it, and is not counted as needing you or failed.
 
 ## Commands
 
@@ -97,9 +97,9 @@ The desktop app's session tools, the `update_plan` and `wrap_up` tools, the file
 
 - **Alerts are toasts only.** Native notifications do not work on desktop, so you see an alert only in the session on screen, and not at all when the side panel is too narrow to show a toast. There is no sound.
 - **The pane stays in the side panel.** It cannot be shown as a small floating card on this build.
-- **Sessions without the mod show less.** They show only what the desktop app says about them: no progress, latest action, subagents or finished entry. The app marks a session as needing input for any question left for you, even one you have already seen, so such a session may sit under Needs you when it is not waiting.
+- **Sessions without the mod show less.** They show only what the desktop app says about them: no progress, latest action or subagents, and a finished entry only while the app marks them unread. The app marks a session as needing input for any question left for you, even one you have already seen, so such a session may sit under Needs you when it is not waiting.
 - **Terminal sessions cannot be jumped to.** They report their state and appear on the desktop board, but **Go** is not offered. `claude -p` runs do not show.
-- **Some changes show up late.** Waiting and running follow within about 4 seconds. Unread, failed and the parent–child nesting come from the app's list and can lag by 30 to 38 seconds.
+- **Some changes show up late.** Waiting and running follow within about 4 seconds. Unread, failed and the parent–child nesting come from the app's list and can lag by 30 to 38 seconds. The exception is an unread session you go to with **Go**: it clears in that pane at once and in the other sessions' panes about ten seconds later.
 - **A workflow's agents are not shown.** Only subagents from the agent list count.
 - **No percentage, no time left.** Estimates tried during development were too far off to be useful.
 - **Undocumented internals.** See the end of How it works: an update may degrade the board to its fallbacks.
