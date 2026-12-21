@@ -12,6 +12,7 @@ Status: version 0.2.0, refreshed for Claude Code 2.1.353 and verified there on W
 
 ```
 .claude-plugin/marketplace.json   marketplace listing (repo = marketplace)
+docs/images/                      README illustrations, drawn from sample data
 plugins/session-board/
   .claude-plugin/plugin.json      manifest: userConfig, types contract
   .claude-plugin/icon.png         listing icon (1024 px square PNG)

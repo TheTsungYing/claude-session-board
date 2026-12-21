@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="132" viewBox="0 0 760 132" font-family="-apple-system, 'Segoe UI', 'Noto Sans TC', 'Microsoft JhengHei', 'PingFang TC', sans-serif" role="img">
+<rect width="760" height="132" rx="12" fill="#1c1c1e"/>
+<rect x="12" y="12" width="736" height="108" rx="14" fill="#232326" stroke="#34343a"/>
+<text x="26" y="44" fill="#e8e8ea" font-size="13" font-weight="600" text-anchor="start" textLength="93.6" lengthAdjust="spacing">Invoice export</text><text x="127.6" y="44" fill="#8e8e96" font-size="13" font-weight="400" text-anchor="middle">·</text><text x="135.6" y="44" fill="#a394f7" font-size="13" font-weight="400" text-anchor="start" textLength="61.6" lengthAdjust="spacing">billing-api</text><text x="205.22" y="44" fill="#8e8e96" font-size="13" font-weight="400" text-anchor="middle">·</text><text x="213.22" y="44" fill="#f0625a" font-size="13" font-weight="400" text-anchor="start" textLength="162.2" lengthAdjust="spacing">waiting for approval: Bash</text>
+<rect x="389.46000000000004" y="28" width="36.4" height="24" rx="8" fill="#3a3a41"/><text x="407.66" y="44" fill="#e8e8ea" font-size="12" font-weight="400" text-anchor="middle">Go</text>
+<text x="675.34" y="44" fill="#8e8e96" font-size="13" font-weight="400" text-anchor="end">3 in progress · 4 done</text>
+<text x="734" y="44" fill="#8e8e96" font-size="13" font-weight="400" text-anchor="end">Board</text>
+<line x1="12" y1="62" x2="748" y2="62" stroke="#34343a"/>
+<text x="26" y="96" fill="#8e8e96" font-size="14" font-weight="400" text-anchor="start">+   Type / for commands</text>
+</svg>

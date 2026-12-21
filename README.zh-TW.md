@@ -32,6 +32,10 @@ claude plugin update session-board@claude-session-board
 
 **看板**（`/board`，或橫帶上的「看板」）：對話旁的 Pane，把其他 session 分成三區，每區的標題附上列數（`進行中 3`）。除了各列自己的原因之外，只有區塊標題帶狀態顏色：「需要你」紅色、「進行中」琥珀色、「已完成」不上色。
 
+<img src="docs/images/board-zh.svg" alt="看板：一個需要你的 session 與原因、一個上層標題底下兩個進行中的 session 與任務清單進度、另一個進行中的 session，以及一個未讀的已完成 session" width="495">
+
+<sub>示意圖，資料為虛構，不是實際截圖。</sub>
+
 - **需要你**：等你授權、等你回答或等你輸入的 session、執行失敗的 session，以及回合結束在一個非你回答不可的問題上的 session。原因以紅字獨立一行顯示（`等你授權：Bash`）。
 - **進行中**：執行中的 session，顯示已經跑了多久和進度。顯示任務清單步驟的 session 佔兩行；沒有任務清單或卡住的，第三行加上最近的動作（`Edit core.ts（剛剛）`）。超過 10 分鐘沒有新的工具呼叫就算卡住，以黃字標出。該 session 的 mod 超過 2 分鐘沒有心跳時標為失聯。
 - **已完成**：每個 session 只佔一行：標題、專案名稱（該組還沒寫過時才寫）和完成時間。收起時列出還沒看過、而且在 60 分鐘內完成的 session，標題前有圓點、標題不淡化。標題上的開關（`已完成 5 · 4 未讀 ▸`）展開後，所有已完成的 session 合成一份清單，最近完成的那一組排最前面：包含已經看過的，以及完成超過 60 分鐘仍未讀的；後者保留圓點，也仍算在未讀數量裡。對未讀的 session 按「前往」，它會立刻從該看板的未讀清單消失，幾秒後再向 App 確認。完成的 session 保留 30 分鐘；桌面 App 仍標為未讀的，保留到你看過為止；該 session 開始下一輪就離開。沒用到工具的回合（一問一答、只打斜線指令）不列。「× 收起」會讓所有 session 一起收掉已完成的列。回合結束時留了問題、但不擋住工作的，問題在滑鼠移上去時顯示；終端機沒有滑鼠停留，改顯示在第二行。
@@ -47,6 +51,10 @@ claude plugin update session-board@claude-session-board
 「前往」會把桌面 App 切到那個 session。
 
 **橫帶**：輸入框上方一行，只講其他 session，不用打開看板也知道有誰需要你。上面的數量一律不含目前所在的 session。
+
+![輸入框上方的橫帶：需要你的 session、原因與「前往」，其他 session 的數量，以及「看板」](docs/images/band-zh.svg)
+
+<sub>示意圖，資料為虛構，不是實際截圖。數量在「標準」與「詳細」設定下才顯示。</sub>
 
 - 預設只在其他 session 需要你（等待、失敗或卡住）時出現，附「前往」。兩個以上時寫「2 個 session 需要你」，附「看板」。
 - 也可以設成永遠顯示（顯示總數，或「沒有其他 session 在工作」）或不顯示，內容也可以多一點：加上各區數量，或最多四列附進度。
@@ -151,6 +159,7 @@ claude plugin test ./plugins/session-board
 
 ```
 .claude-plugin/marketplace.json   marketplace 清單
+docs/images/                      README 的示意圖（虛構資料）
 plugins/session-board/
   .claude-plugin/plugin.json      manifest 與 userConfig
   .claude-plugin/icon.png         清單圖示

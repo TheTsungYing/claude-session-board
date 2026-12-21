@@ -32,6 +32,10 @@ Then open a new session.
 
 **The board** (`/board`, or **Board** on the band): a pane beside the chat that lists the other sessions in three sections, each headed by its name and how many it holds (`In progress 3`). The headings carry the only state colors besides a row's own reason: red for Needs you, amber for In progress, none for Finished.
 
+<img src="docs/images/board-en.svg" alt="The board: one session that needs you with its reason, a parent heading two working sessions with their task-list progress, another working session, and one unread finished session" width="495">
+
+<sub>Illustration with sample data, not a screenshot.</sub>
+
 - **Needs you**: sessions waiting on an approval, a question or your input, sessions that stopped on an error, and sessions whose turn closed on a question they cannot go on without. Each shows why, in red, on a line of its own (`waiting for approval: Bash`).
 - **In progress**: running sessions, with how long they have been at it and their progress. A session that shows a task-list step takes two lines; one without a task list, or stuck, adds its latest action on a third (`Edit core.ts (just now)`). A session with no new tool call for 10 minutes shows as stuck, in yellow. One whose mod stopped sending a heartbeat for 2 minutes shows as offline.
 - **Finished**: each session is one line: its title, its project where the group has not named it already, and when it finished. Folded, the section lists the sessions you have not looked at yet that finished within the last 60 minutes, marked by a dot and an undimmed title. The heading's toggle (`Finished 5 · 4 unread ▸`) opens it to every finished session as one list, the group with the latest finish first: the ones you have looked at, and unread ones older than that, which keep their dot and still count as unread. Pressing **Go** on an unread one clears it there at once, and the app is asked a few seconds later whether it agrees. A finished session stays for 30 minutes, or until you look at it when the desktop app still marks it unread, and leaves when it starts again. A turn that used no tools (a quick question, a slash command) is not listed. **× Clear** removes the finished rows for every session. A turn that ended on a question that does not block shows the question on hover; on the terminal, which has no hover, on a second line.
@@ -47,6 +51,10 @@ Hover a session for **Go**, its latest action where the row does not already sho
 **Go** switches the desktop app to that session.
 
 **The band**: a line above the prompt about the other sessions, so you notice one needs you without opening the board. Its counts never include the session you are in.
+
+![The band above the prompt: the session that needs you with its reason and Go, the counts of the other sessions, and Board](docs/images/band-en.svg)
+
+<sub>Illustration with sample data, not a screenshot. The counts show in the standard and detailed settings.</sub>
 
 - By default it shows only when another session needs you (waiting, failed or stuck), with **Go**. Two or more read `2 sessions need you`, with **Board**.
 - It can show always (with a count, or `No other session is working`) or never. It can also show more: the counts, or up to four rows with their progress.
@@ -151,6 +159,7 @@ For editor type-checking, run `/plugin-types plugins/session-board/.claude/types
 
 ```
 .claude-plugin/marketplace.json   marketplace listing
+docs/images/                      README illustrations (sample data)
 plugins/session-board/
   .claude-plugin/plugin.json      manifest and userConfig
   .claude-plugin/icon.png         listing icon
