@@ -1,12 +1,13 @@
 {
   "name": "claude-session-board",
-  "description": "Claude Code mods: progress board for parallel sessions and worktrees",
+  "description": "Claude Code mods: one board for parallel sessions and worktrees",
   "owner": { "name": "TheTsungYing" },
   "plugins": [
     {
       "name": "session-board",
       "source": "./plugins/session-board",
-      "description": "Shows every running Claude Code session's status, phase and progress in one place"
+      "version": "0.2.0",
+      "description": "Lists every running Claude Code session on one board: who needs you, task-list progress, what finished, and a jump to each"
     }
   ]
 }

@@ -1,8 +1,10 @@
 {
   "name": "session-board",
-  "version": "0.1.0",
-  "description": "Shows every running Claude Code session's status, phase and progress in one place",
+  "version": "0.2.0",
+  "description": "Lists every running Claude Code session on one board: who needs you, task-list progress, what finished, and a jump to each",
   "author": { "name": "TsungYing", "url": "https://github.com/TheTsungYing" },
+  "license": "MIT",
+  "keywords": ["sessions", "dashboard", "worktrees", "progress", "desktop"],
   "types": "./types/index.d.ts",
   "userConfig": {
     "language": {
@@ -15,27 +17,27 @@
     "band": {
       "type": "string",
       "title": "Band above the prompt",
-      "description": "auto: only when another session needs you; always; off",
+      "description": "auto: only when another session needs you (waiting, failed or stuck); always; off",
       "default": "auto",
       "options": ["auto", "always", "off"]
     },
     "bandDetail": {
       "type": "string",
       "title": "Band detail",
-      "description": "compact: who needs you; standard: and the counts; detailed: a few rows with progress",
+      "description": "compact: who needs you; standard: and the counts; detailed: up to four rows with progress",
       "default": "compact",
       "options": ["compact", "standard", "detailed"]
     },
     "autoOpen": {
       "type": "boolean",
       "title": "Open the board when a session starts",
-      "description": "Open the board in every desktop session as it starts",
+      "description": "Open the board in each new desktop session as it starts",
       "default": false
     },
     "stuckMinutes": {
       "type": "number",
       "title": "Stuck after (minutes)",
-      "description": "A running session with no new tool call for this long shows as stuck",
+      "description": "A running session with no new tool call for this many minutes shows as stuck",
       "default": 10,
       "min": 1,
       "max": 1440
@@ -43,7 +45,7 @@
     "toastOnDone": {
       "type": "boolean",
       "title": "Toast when a session finishes",
-      "description": "Show a toast when another session finishes its work",
+      "description": "Show a toast when another session finishes; toasts for waiting and failed sessions always show",
       "default": true
     }
   }
