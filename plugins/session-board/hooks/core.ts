@@ -431,6 +431,44 @@ export const jitterOf = (sessionId: string): number => {
   return Math.round((hash / 9973) * APP_JITTER_MS)
 }
 
+/** How long after Go is pressed on an unread row the app is asked whether it now counts as read. */
+export const READ_ASK_MS = POLL_MS
+/** An answer the app gave this long after the press, or later, is believed over the press. */
+export const READ_SETTLE_MS = 2 * SECOND
+
+/** Unread sessions the person went to from this pane: the app's id, and when Go was pressed. */
+export type Seen = ReadonlyMap<string, number>
+
+/** Whether a press still stands against an answer the app gave at `appAt`: the app may not have heard of it yet. */
+const standsAt = (pressedAt: number, appAt: number): boolean => appAt < pressedAt + READ_SETTLE_MS
+
+/**
+ * The app's list as the board reads it after Go was pressed on unread rows:
+ * each such session counts as looked at until an answer the app gave after
+ * the press says otherwise. The list itself, shared with the other
+ * sessions, is never rewritten from this.
+ */
+export const withSeen = (app: AppSession[] | null, seen: Seen, appAt: number): AppSession[] | null =>
+  app === null || seen.size === 0
+    ? app
+    : app.map(one => {
+        const pressedAt = seen.get(one.sessionId)
+        return one.state === 'unread' && pressedAt !== undefined && standsAt(pressedAt, appAt) ? { ...one, state: 'idle' } : one
+      })
+
+/** The presses an answer given at `appAt` has not yet settled; the rest are forgotten. */
+export const pendingSeen = (seen: Seen, appAt: number): Map<string, number> =>
+  new Map([...seen].filter(([, pressedAt]) => standsAt(pressedAt, appAt)))
+
+/**
+ * When to ask the app about the presses still standing, or null when none
+ * stands: READ_ASK_MS after the latest of them, so one ask serves them all.
+ */
+export const readAskAt = (seen: Seen, appAt: number): number | null => {
+  const pending = [...pendingSeen(seen, appAt).values()]
+  return pending.length === 0 ? null : Math.max(...pending) + READ_ASK_MS
+}
+
 /**
  * The sessions files of sessions the app's list does not hold: terminal
  * sessions, and desktop ones past the list's end. Only these need the
@@ -1216,35 +1254,73 @@ export const nestRows = (rows: readonly BoardRow[]): BoardRow[] => {
   return out
 }
 
+/** Whole minutes after it finished that an unread row stays in view while the finished section is folded. */
+export const UNREAD_SHOWN_MIN = 60
+
 /**
  * The pane's three sections: who needs you (waiting or failed), what is
  * working (stuck and offline included), what finished. A project's sessions
  * sit together, the finished ones latest first, and a session follows the
- * one it sits under when both are in a section. The session the pane belongs
- * to is never among those that need you: the person is looking at it.
+ * one it sits under when both are in a section. The finished rows come apart
+ * too: those nobody has looked at that finished less than UNREAD_SHOWN_MIN
+ * ago (`fresh`), which the pane lists while the section is folded, and the
+ * rest (`folded`: the read ones, and unread ones left unopened for longer,
+ * as a child session's often are). Opened, the section lists `done`, all of
+ * them as one list, so a parent has one header or one row there. The session the pane
+ * belongs to is in no section, whatever its state: the person is looking at
+ * it. It still heads the rows it started (`groupsOf`).
  */
-export type Sections = { urgent: BoardRow[]; working: BoardRow[]; done: BoardRow[] }
+export type Sections = { urgent: BoardRow[]; working: BoardRow[]; done: BoardRow[]; fresh: BoardRow[]; folded: BoardRow[] }
 
-export const sectionsOf = (rows: readonly BoardRow[]): Sections => ({
-  urgent: nestRows(rows.filter(r => needsYou(r.state) && !r.isSelf).sort(byProject)),
-  working: nestRows(rows.filter(r => r.state === 'running' || r.state === 'stuck' || r.state === 'offline').sort(byProject)),
-  done: nestRows(
-    rows.filter(r => r.state === 'done').sort((a, b) => (a.sinceMin ?? 0) - (b.sinceMin ?? 0) || byProject(a, b)),
-  ),
-})
+const isFreshUnread = (row: BoardRow): boolean => row.isUnread && row.sinceMin !== null && row.sinceMin < UNREAD_SHOWN_MIN
+
+export const sectionsOf = (rows: readonly BoardRow[]): Sections => {
+  const others = rows.filter(r => !r.isSelf)
+  const done = others.filter(r => r.state === 'done').sort((a, b) => (a.sinceMin ?? 0) - (b.sinceMin ?? 0) || byProject(a, b))
+  return {
+    urgent: nestRows(others.filter(r => needsYou(r.state)).sort(byProject)),
+    working: nestRows(others.filter(r => r.state === 'running' || r.state === 'stuck' || r.state === 'offline').sort(byProject)),
+    done: nestRows(done),
+    fresh: nestRows(done.filter(isFreshUnread)),
+    folded: nestRows(done.filter(r => !isFreshUnread(r))),
+  }
+}
+
+/** A section's heading with how many rows it holds: `In progress 3`. */
+export const countHeading = (label: string, count: number): string => `${label} ${count}`
+
+/**
+ * The finished section's heading: how many finished, how many of them nobody
+ * has looked at, and the arrow of the toggle that lists the `folded` ones.
+ * With none folded there is nothing to open: no arrow, and `canToggle` false.
+ */
+export const doneHeading = (
+  total: number,
+  unread: number,
+  isOpen: boolean,
+  s: Strings,
+  folded = total - unread,
+): { text: string; canToggle: boolean } => {
+  const canToggle = folded > 0
+  const count = unread > 0 ? ` · ${s.unreadCount(unread)}` : ''
+  return { text: `${s.finished(total)}${count}${canToggle ? ` ${isOpen ? '▾' : '▸'}` : ''}`, canToggle }
+}
 
 /** How many of the rows are finished and not looked at yet. */
 export const unreadCount = (rows: readonly BoardRow[]): number => rows.filter(r => r.isUnread).length
 
-/** Projects with more than one session on the board: those rows show their branch to tell them apart. */
-export const sharedProjects = (rows: readonly BoardRow[]): Set<string> => {
-  const seen = new Set<string>()
-  const shared = new Set<string>()
+/**
+ * Projects whose sessions among `rows` are on different branches: only there
+ * does a row show its branch at rest, to tell the sessions apart. A session
+ * whose branch is not known settles nothing.
+ */
+export const branchedProjects = (rows: readonly BoardRow[]): Set<string> => {
+  const branches = new Map<string, Set<string>>()
   for (const row of rows) {
-    if (seen.has(row.project)) shared.add(row.project)
-    seen.add(row.project)
+    if (row.branch === null || row.branch === '') continue
+    branches.set(row.project, (branches.get(row.project) ?? new Set<string>()).add(row.branch))
   }
-  return shared
+  return new Set([...branches].flatMap(([project, seen]) => (seen.size > 1 ? [project] : [])))
 }
 
 /** Project colors: mid tones readable on light and dark, none red, yellow or green, which mean a state. */
@@ -1313,8 +1389,9 @@ export const ICONS: Record<RowState, string> = {
 
 /**
  * The status line: `🔴1 ❌1 🟡2 ⚠️1 🟢1`; undefined when the board is empty.
- * Finished sessions count once, read or not. This session waiting or failed
- * is not counted, as the pane does not list it.
+ * Finished sessions count once, read or not. It counts this session too,
+ * which the pane does not list, while it works or has finished; this session
+ * waiting or failed is not counted.
  */
 export const statusLine = (rows: readonly BoardRow[]): string | undefined => {
   const states: RowState[] = ['waiting', 'failed', 'running', 'stuck', 'done', 'offline']
@@ -1543,6 +1620,21 @@ export const hoverText = (row: BoardRow, s: Strings): string | null => {
 }
 
 /**
+ * What shows when the pointer is on a finished row, whose one line at rest
+ * is its title: where it is, how long the turn took, lines changed, the
+ * question the turn left, and last (the line is cut there) its summary.
+ */
+export const doneHoverText = (row: BoardRow, s: Strings): string =>
+  [
+    row.project,
+    ...(row.branch === null ? [] : [fit(row.branch, HOVER_BRANCH_CELLS)]),
+    ...(row.elapsedMin === null ? [] : [s.took(s.minutes(row.elapsedMin))]),
+    ...(row.added > 0 || row.removed > 0 ? [`+${row.added} −${row.removed}`] : []),
+    ...(row.ask === null ? [] : [row.ask]),
+    ...(row.recap === null ? [] : [row.recap]),
+  ].join(' · ')
+
+/**
  * Whether a new turn carries on the last one rather than starting new work:
  * a background task's notice woke the session, or its subagents still run.
  */
@@ -1703,6 +1795,29 @@ export const actionText = (row: BoardRow, s: Strings): string | null => {
   return s.actionAt(row.action, row.actionMin === 0 ? s.justNow : s.ago(s.minutes(row.actionMin)))
 }
 
+/**
+ * A working row's latest action as the pane draws it, cut to `cols`, and
+ * whether it shows only while the pointer is on the row. A row whose second
+ * line carries a task-list step says what it is doing there, so its action
+ * waits for the hover; where the surface has none (`hasHover` false) every
+ * row keeps the line. A row with no task list keeps it, the action being the
+ * only word on what it does, and so does a stuck row, where it stopped being
+ * the point. A subagent's word in the action's place follows the same rule,
+ * and is left out of the hover, which lists the running subagents itself.
+ */
+export const actionLine = (
+  row: BoardRow,
+  s: Strings,
+  cols: number,
+  hasHover: boolean,
+): { text: string; isOnHover: boolean } | null => {
+  const text = actionText(row, s)
+  if (text === null) return null
+  const isOnHover = hasHover && row.planTotal > 0 && row.state !== 'stuck'
+  if (isOnHover && row.isAgentAction) return null
+  return { text: fit(text, Math.max(0, cols)), isOnHover }
+}
+
 // ---- Laying out the pane's rows
 
 /** Cells one level of nesting moves a row to the right, and the levels drawn at most: a deeper row stays at the last. */
@@ -1710,6 +1825,9 @@ export const INDENT_CELLS = 2
 export const MAX_INDENT_LEVELS = 2
 /** Drawn dim before the title of a row that sits under the one above it. */
 export const GUIDE = '└'
+/** Drawn before the title of a finished row nobody has looked at yet, and the cells it takes with its gap. */
+export const UNREAD_DOT = '●'
+export const UNREAD_DOT_CELLS = 2
 
 /** A row of a section with how deep it sits under the rows above it, and the cells that moves it. */
 export type Placed = { row: BoardRow; depth: number; indent: number }
@@ -1745,8 +1863,14 @@ export const placeRows = (rows: readonly BoardRow[]): Placed[] => {
  */
 export type Header = { parentId: string; title: string; isSelf: boolean }
 
-/** Rows drawn together: a header and the rows under it, or a row at the left edge and the rows under it. */
-export type Group = { header: Header | null; rows: Placed[] }
+/**
+ * Rows drawn together: a header and the rows under it, or a row at the left
+ * edge and the rows under it. `project` is the one the group states once:
+ * under a header, the project all its rows share, else null; else the first
+ * row's. A row of that project other than the one that states it leaves its
+ * own out (`statesProject`).
+ */
+export type Group = { header: Header | null; rows: Placed[]; project: string | null }
 
 /**
  * A section's rows in groups. A row at the left edge opens a group and the
@@ -1764,23 +1888,99 @@ export const groupsOf = (rows: readonly BoardRow[]): Group[] => {
     if (depth === 1 && row.parentId !== null && isHeaded(row, shown)) {
       current = headed.get(row.parentId)
       if (current === undefined) {
-        current = { header: { parentId: row.parentId, title: row.parentTitle ?? '', isSelf: row.isParentSelf === true }, rows: [] }
+        current = {
+          header: { parentId: row.parentId, title: row.parentTitle ?? '', isSelf: row.isParentSelf === true },
+          rows: [],
+          project: null,
+        }
         headed.set(row.parentId, current)
         groups.push(current)
       }
     } else if (depth === 0 || current === undefined) {
-      current = { header: null, rows: [] }
+      current = { header: null, rows: [], project: row.project }
       groups.push(current)
     }
     current.rows.push(placed)
+  }
+  for (const group of groups) {
+    if (group.header === null) continue
+    const first = group.rows[0]?.row.project ?? null
+    group.project = first !== null && group.rows.every(p => p.row.project === first) ? first : null
   }
   return groups
 }
 
 /**
- * A header's line, cut to `cols` less the cells a control beside it takes:
- * the parent's title, and where it is the pane's own session the mark that
- * says so, which is kept whole.
+ * Whether a row of a group names its project itself: the first row of a
+ * group without a header does, and any row of another project than the one
+ * the group states.
+ */
+export const statesProject = (group: Group, placed: Placed): boolean =>
+  group.project === null || placed.row.project !== group.project || (group.header === null && group.rows[0] === placed)
+
+/**
+ * The finished section's groups, the one with the latest finish first. The
+ * rows of a group keep their order: a parent, then the rows under it.
+ */
+export const latestFirst = (groups: readonly Group[]): Group[] => {
+  // A finish with no time known counts as just now, as where the rows are ordered.
+  const latest = (group: Group): number => Math.min(...group.rows.map(p => p.row.sinceMin ?? 0))
+  return groups
+    .map((group, i) => ({ group, i, at: latest(group) }))
+    .sort((a, b) => (a.at === b.at ? a.i - b.i : a.at < b.at ? -1 : 1))
+    .map(one => one.group)
+}
+
+/** Cells a header's title keeps while the project beside it wants the room. */
+const HEADER_TITLE_KEEP = 12
+
+/**
+ * A title and the project stated beside it on one line, cut to `cols`: the
+ * project gives way first, cut and then left out where only a stub of it
+ * would show; only then is the title cut. `project` null or empty for none.
+ */
+export const titleParts = (title: string, project: string | null, cols: number): { title: string; sep: string; project: string } => {
+  const room = Math.max(0, cols)
+  const name = project ?? ''
+  const left = room - textWidth(title) - textWidth(SEP)
+  const shown = name === '' || left < Math.min(textWidth(name), PROJECT_MIN) ? '' : fit(name, left)
+  const sep = shown === '' ? '' : SEP
+  return { title: fit(title, room - textWidth(sep) - textWidth(shown)), sep, project: shown }
+}
+
+/**
+ * A header's line in its parts, cut together to `cols` less the cells a
+ * control beside it takes: the parent's title; where it is the pane's own
+ * session the mark that says so, kept whole; and the project its rows share
+ * (`project`, null for none), led by its separator. The title gives way
+ * first, down to a dozen cells; then the project is cut, and left out where
+ * only a stub of it would show. With `keepsTitle`, as in the finished
+ * section where the title is what tells a session, the project gives way
+ * first and the title is cut only once it is gone.
+ */
+export const headerParts = (
+  header: Header,
+  project: string | null,
+  s: Strings,
+  cols: number,
+  controlCells = 0,
+  keepsTitle = false,
+): { title: string; mark: string; sep: string; project: string } => {
+  const mark = header.isSelf ? ` · ${s.here}` : ''
+  const room = Math.max(0, cols - controlCells - textWidth(mark))
+  if (keepsTitle) return { ...titleParts(header.title, project, room), mark }
+  const name = project ?? ''
+  const keep = Math.min(textWidth(header.title), HEADER_TITLE_KEEP)
+  const left = room - keep - textWidth(SEP)
+  const shown = name === '' || left < Math.min(textWidth(name), PROJECT_MIN) ? '' : fit(name, left)
+  const sep = shown === '' ? '' : SEP
+  return { title: fit(header.title, room - textWidth(sep) - textWidth(shown)), mark, sep, project: shown }
+}
+
+/**
+ * A header's line with no project, cut to `cols` less the cells a control
+ * beside it takes: the parent's title, and where it is the pane's own
+ * session the mark that says so, which is kept whole.
  */
 export const headerLine = (header: Header, s: Strings, cols: number, controlCells = 0): string => {
   const mark = header.isSelf ? ` · ${s.here}` : ''
@@ -1797,8 +1997,8 @@ const BRANCH_KEEP = 12
 const STUB_CELLS = 6
 
 /**
- * What follows a row's project: its branch, shown where the project has more
- * than one session, and its marks (`here`, `terminal`, `unread`), each led by
+ * What follows a row's project: its branch, shown where the project's
+ * sessions are on different branches, and its mark (`terminal`), each led by
  * its separator.
  */
 export type Tags = { branch: string | null; marks: string }
@@ -1806,13 +2006,17 @@ export type Tags = { branch: string | null; marks: string }
 /**
  * Where a row is, cut to `cols`: the project, then its tags. The branch
  * gives way first, cut and then left out; only then is the project name
- * shortened. The marks are cut last.
+ * shortened. The marks are cut last. A row whose group states the project
+ * for it passes none, and the line is its tags alone, or empty.
  */
 export const placeOf = (project: string, tags: Tags, cols: number): { project: string; tags: string } => {
   const branch = tags.branch ?? ''
-  const room = cols - textWidth(project) - textWidth(tags.marks) - textWidth(SEP)
+  const room = cols - textWidth(project) - textWidth(tags.marks) - (project === '' ? 0 : textWidth(SEP))
   const shown = branch === '' || room < Math.min(textWidth(branch), BRANCH_MIN) ? '' : fit(branch, room)
-  const [shownProject, shownTags] = fitParts([project, `${shown === '' ? '' : SEP}${shown}${tags.marks}`], Math.max(0, cols), 0)
+  const after = `${shown === '' ? '' : SEP}${shown}${tags.marks}`
+  // With no project before them the tags open the line: no separator leads them.
+  const rest = project === '' && after.startsWith(SEP) ? after.slice(SEP.length) : after
+  const [shownProject, shownTags] = fitParts([project, rest], Math.max(0, cols), 0)
   return { project: shownProject, tags: shownTags }
 }
 
@@ -1820,7 +2024,10 @@ export const placeOf = (project: string, tags: Tags, cols: number): { project: s
 const placeWidth = (project: string, tags: Tags): number =>
   textWidth(project) +
   textWidth(tags.marks) +
-  (tags.branch === null || tags.branch === '' ? 0 : textWidth(SEP) + Math.min(textWidth(tags.branch), BRANCH_KEEP))
+  (tags.branch === null || tags.branch === ''
+    ? 0
+    : // With no project before it the branch opens the line, with no separator.
+      (project === '' ? 0 : textWidth(SEP)) + Math.min(textWidth(tags.branch), BRANCH_KEEP))
 
 /** `text` cut to `room`, or nothing where only a stub of it would be left. */
 const fitOrDrop = (text: string, room: number): string => (room >= Math.min(textWidth(text), STUB_CELLS) ? fit(text, room) : '')
@@ -1830,58 +2037,77 @@ const fitOrDrop = (text: string, room: number): string => (room >= Math.min(text
  * its tags, then after the bar `2/5`, the step and the agents (`detail`).
  * The step text gives way first, down to nothing; then the branch; then the
  * project name, to a few cells; then the agents go. The bar and the count
- * (or the phase) are never cut.
+ * (or the phase) are never cut. With `hasProject` false the project is left
+ * out, its group having stated it, and the step has that room.
  */
 export type WorkingLine = { project: string; tags: string; sep: string; detail: string; barCells: number }
 
-export const workingLine = (row: BoardRow, s: Strings, tags: Tags, cols: number, hasPicture: boolean): WorkingLine => {
+export const workingLine = (
+  row: BoardRow,
+  s: Strings,
+  tags: Tags,
+  cols: number,
+  hasPicture: boolean,
+  hasProject = true,
+): WorkingLine => {
+  const project = hasProject ? row.project : ''
   const parts = progressParts(row, s, hasPicture)
   const room = Math.max(0, cols - parts.barCells)
   const head = textWidth(parts.head)
   const sep = textWidth(SEP)
-  const tail = head + textWidth(parts.tail) + Math.min(textWidth(row.project), PROJECT_MIN) + sep <= room ? parts.tail : ''
-  const step = fitOrDrop(parts.step, room - head - textWidth(tail) - sep - placeWidth(row.project, tags))
+  const tail = head + textWidth(parts.tail) + Math.min(textWidth(project), PROJECT_MIN) + sep <= room ? parts.tail : ''
+  const step = fitOrDrop(parts.step, room - head - textWidth(tail) - sep - placeWidth(project, tags))
   const detail = `${parts.head}${step}${tail}`
   const left = Math.max(0, room - textWidth(detail))
-  const place = placeOf(row.project, tags, left - sep)
-  const [shownSep] = fitParts([SEP], Math.max(0, left - textWidth(place.project + place.tags)))
+  const place = placeOf(project, tags, left - sep)
+  const placed = textWidth(place.project + place.tags)
+  // Nothing before the bar: nothing to set it off from.
+  const [shownSep] = placed === 0 ? [''] : fitParts([SEP], Math.max(0, left - placed))
   return { ...place, sep: shownSep, detail, barCells: parts.barCells }
 }
 
 /**
  * A row that needs you, its lines under the title cut to `cols`: where it
- * is, and on a line of its own why it needs you.
+ * is (empty for a row whose group states its project and that has no tag),
+ * and on a line of its own why it needs you.
  */
 export const urgentLine = (
   row: BoardRow,
   s: Strings,
   tags: Tags,
   cols: number,
+  hasProject = true,
 ): { project: string; tags: string; reason: string } => ({
-  ...placeOf(row.project, tags, cols),
+  ...placeOf(hasProject ? row.project : '', tags, cols),
   reason: fit(urgentText(row, s), Math.max(0, cols)),
 })
 
 /**
- * A finished row's second line, cut to `cols`: where it is, then the question
- * its turn left. The question gives way first, then the branch, then the project.
+ * A finished row's second line where the surface has no hover and the row
+ * left a question, cut to `cols`: where it is, then the question. The
+ * question gives way first, then the branch, then the project. With
+ * `hasProject` false the project, which the row's first line or its group
+ * states, is left out. Elsewhere these are in the row's hover line.
  */
-export const doneLine = (row: BoardRow, tags: Tags, cols: number): { place: string; ask: string } => {
-  const ask = row.ask === null ? '' : fitOrDrop(`${SEP}${row.ask}`, cols - placeWidth(row.project, tags))
-  const place = placeOf(row.project, tags, cols - textWidth(ask))
-  return { place: place.project + place.tags, ask }
+export const doneLine = (row: BoardRow, tags: Tags, cols: number, hasProject = true): { place: string; ask: string } => {
+  const project = hasProject ? row.project : ''
+  const ask = row.ask === null ? '' : fitOrDrop(`${SEP}${row.ask}`, cols - placeWidth(project, tags))
+  const place = placeOf(project, tags, cols - textWidth(ask))
+  const where = place.project + place.tags
+  // Nothing before the question: it opens the line.
+  return where === '' && ask !== '' ? { place: '', ask: fit(row.ask ?? '', Math.max(0, cols)) } : { place: where, ask }
 }
 
 /**
  * The line shown while the pointer is on a row, cut to `cols`: the four
  * phases for a row whose bar is theirs (a task list's own bar already says
- * how far it got), left out where they do not fit, then `hoverText`. Null
- * when there is nothing to show.
+ * how far it got), left out where they do not fit, then `hoverText`, or for
+ * a finished row `doneHoverText`. Null when there is nothing to show.
  */
 export type HoverLine = { hasSteps: boolean; text: string }
 
 export const hoverLine = (row: BoardRow, s: Strings, cols: number): HoverLine | null => {
-  const text = hoverText(row, s)
+  const text = row.state === 'done' ? doneHoverText(row, s) : hoverText(row, s)
   const stepsWidth = textWidth(PHASES.map(p => s.steps[p]).join(' › '))
   const hasSteps = row.phase !== null && row.state !== 'done' && row.planTotal === 0 && stepsWidth <= cols
   if (text === null) return hasSteps ? { hasSteps, text: '' } : null

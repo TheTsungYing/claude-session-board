@@ -16,6 +16,7 @@ import {
   appText,
   assignColors,
   bandOf,
+  branchedProjects,
   bandRows,
   barSvg,
   firstSentence,
@@ -56,7 +57,6 @@ import {
   restText,
   sectionsOf,
   sharedAppText,
-  sharedProjects,
   staleFiles,
   startTurn,
   stateOf,
@@ -404,7 +404,8 @@ describe('the board', () => {
     expect(urgent.map(r => r.title)).toEqual(['Offer form'])
     expect(working.map(r => r.title)).toEqual(['Export', 'Rounding', 'Search'])
     expect(done).toEqual([])
-    expect([...sharedProjects(rows)].sort()).toEqual(['erp', 'kb'])
+    // No branch is known from the sessions files: none tells two sessions apart.
+    expect([...branchedProjects(rows)]).toEqual([])
     expect(statusLine(rows)).toBe('🔴1 🟡3')
     expect(statusLine([])).toBe(undefined)
   })

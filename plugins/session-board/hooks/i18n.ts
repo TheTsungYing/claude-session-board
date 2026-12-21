@@ -12,8 +12,6 @@ export type Strings = {
   finished: (n: number) => string
   /** Beside the finished count: how many of them nobody has looked at. */
   unreadCount: (n: number) => string
-  /** On a finished row not looked at yet. */
-  unread: string
   clearDone: string
   empty: string
   /** Only sessions running this mod show: neither the app's list nor the sessions files could be read. */
@@ -86,9 +84,8 @@ const en: Strings = {
   inProgress: 'In progress',
   finished: n => `Finished ${n}`,
   unreadCount: n => `${n} unread`,
-  unread: 'unread',
   clearDone: '× Clear',
-  empty: 'No session is working or recently finished.',
+  empty: 'No other session is working or recently finished.',
   fallback: "Claude Code's session list could not be read: only sessions running this mod show.",
   here: 'here',
   terminal: 'terminal',
@@ -150,9 +147,8 @@ const zhTW: Strings = {
   inProgress: '進行中',
   finished: n => `已完成 ${n}`,
   unreadCount: n => `${n} 未讀`,
-  unread: '未讀',
   clearDone: '× 收起',
-  empty: '目前沒有執行中或剛完成的 session。',
+  empty: '目前沒有其他執行中或剛完成的 session。',
   fallback: '讀不到 Claude Code 的 session 清單，只顯示有載入這個 mod 的 session。',
   here: '這裡',
   terminal: '終端機',

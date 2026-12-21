@@ -287,7 +287,7 @@ declare module 'claude-code' {
     'session-board': {
       /** The merged view of every session, written by the poll. */
       board: Board
-      /** Whether the finished sessions are listed. */
+      /** Whether every finished session is listed, not only the unread ones that finished lately. */
       doneOpen: boolean
       /** Whether the board's settings section is open. */
       settingsOpen: boolean

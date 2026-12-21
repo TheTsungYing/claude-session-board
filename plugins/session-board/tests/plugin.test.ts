@@ -187,6 +187,40 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
   return { clock, files, status, toasts, opened, ran, renamed, disk, session, app, agents }
 }
 
+/** Another session's record, as its mod would write it: the session the app lists as `local_<id>`, its row `cc-<id>`. */
+const recordFile = (id: string, turn: Record<string, unknown> = {}, fields: Record<string, unknown> = {}) => ({
+  text: JSON.stringify({
+    v: 1,
+    sessionId: `cc-${id}`,
+    appId: `local_${id}`,
+    cwd: 'D:/Code/erp',
+    project: 'erp',
+    branch: null,
+    startedAt: T0,
+    heartbeatAt: T0,
+    endedAt: null,
+    waiting: null,
+    state: { status: 'busy', since: T0 },
+    turn: {
+      id: 't1',
+      text: 'Work',
+      startedAt: T0,
+      endedAt: null,
+      isAborted: false,
+      lastActivityAt: T0,
+      toolCount: 1,
+      phase: 'implement',
+      recent: [],
+      agents: [],
+      added: 0,
+      removed: 0,
+      ...turn,
+    },
+    ...fields,
+  }),
+  mtimeMs: T0,
+})
+
 test('the board lists other sessions and tells when one waits', async ($, on) => {
   const { clock, status, toasts, session } = world(on)
   session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
@@ -356,21 +390,267 @@ test('the task list is kept from update_plan calls, and a refused call changes n
   expect(record.turn?.toolCount).toBe(1)
   expect(record.turn?.recent.map(r => r.label)).toEqual(['Read export.ts'])
 
+  // The session on screen has no row of its own: the pane has nothing to list.
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ key: 'bar-self' })).not.toBe(undefined)
-  expect(await ui.find({ text: /^ 2\/3 Add the CSV writer$/ })).not.toBe(undefined)
-  expect(await ui.find({ text: /^Read export\.ts/ })).not.toBe(undefined)
+  expect(await ui.find({ key: 'card-self' })).toBe(undefined)
+  expect(await ui.find({ text: /2\/3/ })).toBe(undefined)
+  expect(await ui.find({ text: 'No other session is working or recently finished.' })).not.toBe(undefined)
   await ui.unmount()
 
-  // A new turn that does not touch the list goes back to its phase.
+  // A new turn that does not touch the list keeps it, as the earlier turn's.
   await $.turn.complete({ turnId: 't1', reason: 'answer' } as never)
   await $.turn.start({ turnId: 't2', text: 'Now the header row' })
   await $.tool.call({ tool: 'Edit', file_path: 'D:/Code/erp/export.ts', old_string: 'a', new_string: 'b' } as never)
   await clock.advance(5 * SECOND)
-  const next = await $.ui.mount(PANE)
-  expect(await next.find({ text: /^ Build$/ })).not.toBe(undefined)
-  expect(await next.find({ text: /2\/3/ })).toBe(undefined)
-  await next.unmount()
+  expect(written(files).plan?.turnId).toBe('t1')
+})
+
+const PLAN_STEPS = [
+  { content: 'Read the export code', status: 'completed' },
+  { content: 'Add the CSV writer', status: 'in_progress' },
+  { content: 'Run the tests', status: 'pending' },
+]
+
+test('a row with a task list keeps its latest action for the pointer; a row without one shows it', async ($, on) => {
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [listed('p', { title: 'Invoice export', state: 'working' }), listed('q', { title: 'Offer form', state: 'working' })]
+  files.set(`${BOARD}/cc-p.json`, recordFile('p', { recent: [{ at: T0, label: 'Read export.ts' }] }, { plan: { turnId: 't1', steps: PLAN_STEPS } }))
+  // Its list is an earlier turn's: the row is back to its phase.
+  files.set(`${BOARD}/cc-q.json`, recordFile('q', { id: 't2', recent: [{ at: T0, label: 'Edit form.ts' }] }, { plan: { turnId: 't1', steps: PLAN_STEPS } }))
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  /** The lines under a row's title: whether each shows at rest, its element and its text. */
+  const under = (card: unknown) =>
+    childrenOf(linesOf(card as Drawn | undefined).rest).map(c => [c.props.display === 'none' ? 'hover' : 'rest', c.type, c.text])
+
+  const ui = await $.ui.mount(paneAt(55))
+  expect(await ui.find({ key: 'bar-cc-p' })).not.toBe(undefined)
+  // Two lines at rest: the step is on the second, the action behind the pointer.
+  expect(under(await ui.find({ key: 'card-cc-p' }))).toEqual([
+    ['rest', 'Box', 'erp ·  2/3 Add the CSV writer'],
+    ['hover', 'Box', 'Read export.ts (just now)'],
+  ])
+  expect(under(await ui.find({ key: 'card-cc-q' }))).toEqual([
+    ['rest', 'Box', 'erp ·  Build'],
+    ['rest', 'Text', 'Edit form.ts (just now)'],
+    ['hover', 'Box', 'Explore › Build › Verify › Wrap up'],
+  ])
+  const hidden = childrenOf(linesOf((await ui.find({ key: 'card-cc-p' })) as Drawn | undefined).rest)[1]
+  expect(hidden?.hover).toEqual({ display: 'flex' })
+  await ui.unmount()
+
+  // No pointer there: the lines as they were.
+  const terminal = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
+  expect(under(await terminal.find({ key: 'card-cc-p' })).map(line => [line[0], line[2]])).toEqual([
+    ['rest', 'erp ·  2/3 Add the CSV writer'],
+    ['rest', 'Read export.ts (just now)'],
+  ])
+  await terminal.unmount()
+})
+
+test("the pane's own session has no row while it works or once it finished, and heads the sessions it started", async ($, on) => {
+  const { clock, status, app } = world(on, { settings: { band: 'always', bandDetail: 'standard' } })
+  app.self = { ...SELF, title: 'Orchestrate the refresh' }
+  app.list = [
+    listed('a', { title: 'Batch one', state: 'working', startedBy: 'local_self' }),
+    listed('b', { title: 'Batch two', state: 'working', startedBy: 'local_self' }),
+  ]
+  on('tool.call', async () => ({ result: 'ok' }) as never)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Run the batches' })
+  await $.tool.call({ tool: 'Edit', file_path: 'D:/Code/erp/a.ts', old_string: 'a', new_string: 'b' } as never)
+  await clock.advance(5 * SECOND)
+
+  // The status line counts this session with the two others; the band counts the others alone.
+  expect(status.at(-1)).toBe('🟡3')
+  let band = await $.ui.mount(BAND)
+  expect(await band.find({ text: '2 in progress' })).not.toBe(undefined)
+  await band.unmount()
+
+  let ui = await $.ui.mount(paneAt(55))
+  expect(await ui.find({ key: 'card-self' })).toBe(undefined)
+  expect(await ui.find({ text: 'In progress 2' })).not.toBe(undefined)
+  // Running, it is the dim line above the rows it started.
+  const group = (await ui.find({ key: 'group-local_a' })) as Drawn | undefined
+  expect(childrenOf(group).map(c => c.key)).toEqual(['head-local_a', 'card-local_a', 'card-local_b'])
+  expect(childrenOf(childrenOf(group)[0]).map(c => [c.text, c.props.dimColor])).toEqual([
+    ['Orchestrate the refresh · here · ', true],
+    ['erp', undefined],
+    ['', undefined],
+  ])
+  await ui.unmount()
+
+  await $.turn.complete({ turnId: 't1', reason: 'answer' } as never)
+  await clock.advance(5 * SECOND)
+  expect(status.at(-1)).toBe('🟡2 🟢1')
+  band = await $.ui.mount(BAND)
+  expect(await band.find({ text: '2 in progress' })).not.toBe(undefined)
+  await band.unmount()
+  ui = await $.ui.mount(paneAt(55))
+  expect(await ui.find({ key: 'done-self' })).toBe(undefined)
+  expect(await ui.find({ key: 'done-toggle' })).toBe(undefined)
+  expect((await ui.find({ key: 'head-local_a' }))?.text).toBe('Orchestrate the refresh · here · erp')
+  await ui.unmount()
+})
+
+/** How often the app was asked for its list. */
+const asks = (calls: string[]) => calls.filter(call => call.endsWith('/list_sessions')).length
+
+test('unread finished sessions show under the collapsed heading, and the toggle lists the read ones', async ($, on) => {
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [
+    listed('u', { title: 'Offer form', state: 'unread' }),
+    listed('r1', { title: 'Invoice export', state: 'idle' }),
+    listed('r2', { title: 'Tax report', state: 'idle' }),
+    // Left unread two hours ago, as a child session's result often is.
+    listed('o', { title: 'Old batch', state: 'unread', lastActivityAt: new Date(T0 - 120 * 60 * SECOND).toISOString() }),
+    listed('w', { title: 'Price list', state: 'working' }),
+    listed('n', { title: 'Stock count', state: 'needs_input' }),
+  ]
+  for (const id of ['r1', 'r2']) {
+    files.set(`${BOARD}/cc-${id}.json`, recordFile(id, { endedAt: T0, toolCount: 2 }, { state: { status: 'idle', since: T0 } }))
+  }
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  expect(await ui.find({ text: 'Needs you 1' })).not.toBe(undefined)
+  expect(await ui.find({ text: 'In progress 1' })).not.toBe(undefined)
+  const label = async () => (await ui.find({ key: 'done-toggle' }))?.props.label
+  // The old one counts as unread too.
+  expect(await label()).toBe('Finished 4 · 2 unread ▸')
+  // Collapsed: the one that finished lately is listed; the read ones and the old one are not.
+  const titleOf = async (key: string) => linesOf((await ui.find({ key })) as Drawn | undefined).first.find(c => c.text !== '●')
+  const unread = await titleOf('done-local_u')
+  expect([unread?.text, unread?.props.bold === true, unread?.props.dimColor === true]).toEqual(['Offer form', false, false])
+  expect(linesOf((await ui.find({ key: 'done-local_u' })) as Drawn | undefined).first[0]?.text).toBe('●')
+  expect(await ui.find({ key: 'done-cc-r1' })).toBe(undefined)
+  expect(await ui.find({ key: 'done-local_o' })).toBe(undefined)
+
+  await ui.press({ key: 'done-toggle' })
+  expect(await label()).toBe('Finished 4 · 2 unread ▾')
+  const looked = await titleOf('done-cc-r1')
+  expect([looked?.text, looked?.props.dimColor]).toEqual(['Invoice export', true])
+  expect(await ui.find({ key: 'done-cc-r2' })).not.toBe(undefined)
+  const section = childrenOf((await ui.find({ key: 'done' })) as Drawn | undefined).map(c => c.key)
+  // Opened, the section is one list, the latest finish first; the three finished together, by title.
+  expect(section.slice(1)).toEqual(['group-cc-r1', 'group-local_u', 'group-cc-r2', 'group-local_o'])
+  // Expanded, the old one looks unread still.
+  const old = linesOf((await ui.find({ key: 'done-local_o' })) as Drawn | undefined).first
+  expect([old[0]?.text, old[1]?.text, old[1]?.props.dimColor === true]).toEqual(['●', 'Old batch', false])
+
+  await ui.press({ key: 'done-toggle' })
+  expect(await ui.find({ key: 'done-cc-r1' })).toBe(undefined)
+  expect(await ui.find({ key: 'done-local_o' })).toBe(undefined)
+  expect(await ui.find({ key: 'done-local_u' })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('Go on an unread row clears it at once, asks the app once, and believes what it says', async ($, on) => {
+  const { clock, files, app, ran } = world(on)
+  app.self = SELF
+  app.list = [listed('u', { title: 'Offer form', state: 'unread' }), listed('w', { title: 'Price list', state: 'working' })]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+  expect(asks(app.calls)).toBe(1)
+
+  const isShown = async () => {
+    const ui = await $.ui.mount(paneAt(55))
+    const found = (await ui.find({ key: 'done-local_u' })) !== undefined
+    await ui.unmount()
+    return found
+  }
+  const go = async () => {
+    const ui = await $.ui.mount(paneAt(55))
+    await ui.press({ key: 'jump-local_u' })
+    await clock.settle()
+    await ui.unmount()
+  }
+
+  await go()
+  expect(ran.at(-1)).toEqual(['explorer.exe', 'claude://claude.ai/epitaxy/local_u'])
+  // Gone here at once, before the app is heard: nothing was asked.
+  expect(await isShown()).toBe(false)
+  expect(asks(app.calls)).toBe(1)
+
+  // A few seconds on the app is asked, once. It still says unread: the row is back.
+  await clock.advance(8 * SECOND)
+  expect(asks(app.calls)).toBe(2)
+  expect(await isShown()).toBe(true)
+  await clock.advance(10 * SECOND)
+  expect(asks(app.calls)).toBe(2)
+
+  // Gone to again, and this time the app has it read: it stays gone, and the shared list says so to every session.
+  app.list = [listed('u', { title: 'Offer form', state: 'idle' }), listed('w', { title: 'Price list', state: 'working' })]
+  await go()
+  expect(await isShown()).toBe(false)
+  await clock.advance(8 * SECOND)
+  expect(asks(app.calls)).toBe(3)
+  expect(await isShown()).toBe(false)
+  const list = JSON.parse(files.get(SHARED)?.text ?? '{}') as { at: number; sessions: { sessionId: string; state: string }[] }
+  expect(list.at > T0 + 23 * SECOND).toBe(true)
+  expect(list.sessions.find(one => one.sessionId === 'local_u')?.state).toBe('idle')
+  await clock.advance(10 * SECOND)
+  expect(asks(app.calls)).toBe(3)
+})
+
+test("an answer another session got after the press is taken up, with no ask of this session's own", async ($, on) => {
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [listed('u', { title: 'Offer form', state: 'unread' })]
+  // With the mod: read, it stays among the finished.
+  files.set(`${BOARD}/cc-u.json`, recordFile('u', { endedAt: T0, toolCount: 2 }, { state: { status: 'idle', since: T0 } }))
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  let ui = await $.ui.mount(paneAt(55))
+  // Everything unread: nothing behind the toggle, so no arrow.
+  expect((await ui.find({ key: 'done-toggle' }))?.props.label).toBe('Finished 1 · 1 unread')
+  await ui.press({ key: 'jump-cc-u' })
+  await clock.settle()
+  await ui.unmount()
+  // Read here from the press on: behind the toggle with the read ones.
+  ui = await $.ui.mount(paneAt(55))
+  expect((await ui.find({ key: 'done-toggle' }))?.props.label).toBe('Finished 1 ▸')
+  expect(await ui.find({ key: 'done-cc-u' })).toBe(undefined)
+  await ui.unmount()
+
+  // Another session asks the app three seconds after the press and shares what it heard.
+  await clock.advance(3 * SECOND)
+  files.set(SHARED, {
+    text: JSON.stringify({ v: 1, at: T0 + 8 * SECOND, sessions: [shared('u', { title: 'Offer form', state: 'idle' }), shared('self', { state: 'idle' })] }),
+    mtimeMs: T0 + 8 * SECOND,
+  })
+  await clock.advance(12 * SECOND)
+  expect(asks(app.calls)).toBe(1)
+  ui = await $.ui.mount(paneAt(55))
+  expect((await ui.find({ key: 'done-toggle' }))?.props.label).toBe('Finished 1 ▸')
+  await ui.unmount()
+})
+
+test("another session's rewrite of the shared list reaches this one on its next poll", async ($, on) => {
+  const { clock, status, files, app } = world(on)
+  app.self = SELF
+  app.list = [listed('w', { title: 'Price list', state: 'working' })]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+  expect(status.at(-1)).toBe('🟡1')
+
+  // Long before this session's own turn to ask.
+  files.set(SHARED, {
+    text: JSON.stringify({
+      v: 1,
+      at: T0 + 5 * SECOND,
+      sessions: [shared('w', { title: 'Price list' }), shared('x', { title: 'Tax report' }), shared('self', { state: 'idle' })],
+    }),
+    mtimeMs: T0 + 5 * SECOND,
+  })
+  await clock.advance(5 * SECOND)
+  expect(status.at(-1)).toBe('🟡2')
+  expect(asks(app.calls)).toBe(1)
 })
 
 test('session.state turns waiting on and off, with the tool the dialog asks about', async ($, on) => {
@@ -457,7 +737,8 @@ test('a turn that closes blocked needs you; a question that does not block stays
   expect(status.at(-1)).toBe('🟢1')
   let ui = await $.ui.mount(PANE)
   await ui.press({ key: 'done-toggle' })
-  expect(await ui.find({ text: 'erp · Commit it?' })).not.toBe(undefined)
+  // One line at rest: where it is and what it asked wait for the pointer.
+  expect(await ui.find({ text: /^erp · .*Commit it\? · The form is in\.$/ })).not.toBe(undefined)
   expect(await ui.find({ text: 'Needs you' })).toBe(undefined)
   await ui.unmount()
 
@@ -503,16 +784,15 @@ test('/board opens the pane and /board lang switches the language', async ($, on
 })
 
 test('a working row draws its phase bar', async ($, on) => {
-  const { clock, session } = world(on)
-  session(1, { sessionId: 'self', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0 })
-  on('tool.call', async () => ({ result: 'ok' }) as never)
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [listed('x', { title: 'Invoice export', state: 'working' })]
+  files.set(`${BOARD}/cc-x.json`, recordFile('x'))
   await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
-  await $.turn.start({ turnId: 't1', text: 'Add the invoice export' })
-  await $.tool.call({ tool: 'Edit', file_path: 'D:/Code/erp/a.ts', old_string: 'a', new_string: 'b' } as never)
   await clock.advance(5 * SECOND)
 
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ key: 'bar-self' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'bar-cc-x' })).not.toBe(undefined)
   await ui.unmount()
 })
 
@@ -589,7 +869,7 @@ test('the settings section switches the language', async ($, on) => {
   const pane = await $.ui.mount(PANE)
   await pane.press({ key: 'settings' })
   await pane.select({ key: 'set-language', value: 'zh-TW' })
-  expect(await pane.find({ text: '目前沒有執行中或剛完成的 session。' })).not.toBe(undefined)
+  expect(await pane.find({ text: '目前沒有其他執行中或剛完成的 session。' })).not.toBe(undefined)
   await pane.unmount()
 })
 
@@ -1004,11 +1284,13 @@ test('finished and working children nest too, and a parent with no row in the se
   // The header: the parent's title alone, dim, then room, then Go for the pointer; its rows after it.
   const group = (await ui.find({ key: 'group-local_w' })) as Drawn | undefined
   expect(childrenOf(group).map(c => c.key)).toEqual(['head-local_w', 'card-local_w', 'card-local_x'])
-  const [name, room, go] = childrenOf(childrenOf(group)[0])
-  expect([name?.type, name?.text, name?.props.dimColor, name?.props.bold]).toEqual(['Text', 'Plan the refresh', true, undefined])
+  const [name, project, room, go] = childrenOf(childrenOf(group)[0])
+  expect([name?.type, name?.text, name?.props.dimColor, name?.props.bold]).toEqual(['Text', 'Plan the refresh · ', true, undefined])
+  // The project its rows share, stated here once.
+  expect([project?.type, project?.text, project?.props.dimColor]).toEqual(['Text', 'erp', undefined])
   expect(room?.props.flexGrow).toBe(1)
   expect([go?.props.display, go?.hover, go?.text]).toEqual(['none', { display: 'flex' }, 'Go'])
-  expect((await ui.find({ key: 'head-local_y' }))?.text).toBe('Tidy the docsGo')
+  expect((await ui.find({ key: 'head-local_y' }))?.text).toBe('Tidy the docs · erpGo')
   // Shown in its own section, or unknown: no header.
   expect(await ui.find({ key: 'head-local_c' })).toBe(undefined)
   expect(await ui.find({ key: 'head-local_z' })).toBe(undefined)
@@ -1029,30 +1311,44 @@ test('finished and working children nest too, and a parent with no row in the se
   expect(await hoverOf('card-local_y')).toEqual([])
   expect(await hoverOf('card-local_x')).toEqual([])
   expect(await hoverOf('card-local_z')).toEqual([])
-  expect(await hoverOf('done-local_c')).toEqual([])
+  expect(await hoverOf('done-local_c')).toEqual(['erp'])
   await ui.unmount()
 })
 
 test('a row lists its running subagents while the pointer is on it, on desktop alone', async ($, on) => {
-  const { clock, agents, session } = world(on)
-  session(1, { sessionId: 'self', name: 'Here', status: 'busy', statusUpdatedAt: T0 })
-  on('tool.call', async () => ({ result: { agentId: 'a1' } }) as never)
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [listed('o', { title: 'Order flow', state: 'working' })]
+  const one = (id: string, label: string, fields: Record<string, unknown> = {}) => ({
+    id,
+    description: label,
+    agentId: id,
+    isDone: false,
+    parentId: null,
+    status: 'running',
+    label,
+    ...fields,
+  })
+  files.set(
+    `${BOARD}/cc-o.json`,
+    recordFile('o', {
+      recent: [{ at: T0, label: 'Agent Review the backend' }],
+      agents: [
+        one('a1', 'Review the backend'),
+        one('a2', 'Reading the tests', { parentId: 'a1' }),
+        one('a3', 'Review the frontend', { isDone: true, status: 'completed' }),
+        one('a4', 'Check the migrations'),
+        one('a5', 'Check the docs'),
+      ],
+    }),
+  )
   await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
-  await $.turn.start({ turnId: 't1', text: 'Review the order flow' })
-  await $.tool.call({ tool: 'Agent', description: 'Review the backend', prompt: 'x' } as never)
-  agents.list = [
-    agent('a1'),
-    agent('a2', { parentId: 'a1', label: 'Reading the tests' }),
-    agent('a3', { label: 'Review the frontend', status: 'completed' }),
-    agent('a4', { label: 'Check the migrations' }),
-    agent('a5', { label: 'Check the docs' }),
-  ]
   await clock.advance(5 * SECOND)
 
   const ui = await $.ui.mount(paneAt(55))
   // At rest the second line counts them; the list is the hover's.
   expect(await ui.find({ text: / · agents 1\/4$/ })).not.toBe(undefined)
-  const lines = [0, 1, 2, 3].map(i => ui.find({ key: `agent-self-${i}` }))
+  const lines = [0, 1, 2, 3].map(i => ui.find({ key: `agent-cc-o-${i}` }))
   const found = (await Promise.all(lines)) as (Drawn | undefined)[]
   expect(found.map(l => (l === undefined ? null : [l.text, l.props.paddingLeft]))).toEqual([
     ['Review the backend', 0],
@@ -1060,14 +1356,16 @@ test('a row lists its running subagents while the pointer is on it, on desktop a
     ['Check the migrations +1', 0],
     null,
   ])
-  const rest = childrenOf(linesOf((await ui.find({ key: 'card-self' })) as Drawn | undefined).rest)
+  const rest = childrenOf(linesOf((await ui.find({ key: 'card-cc-o' })) as Drawn | undefined).rest)
+  // With no task list, what the agent is doing stays on the third line.
+  expect([rest[1]?.type, rest[1]?.text, rest[1]?.props.display]).toEqual(['Text', 'agent: Review the backend', undefined])
   expect(rest.at(-1)?.props.display).toBe('none')
   expect(rest.at(-1)?.hover).toEqual({ display: 'flex' })
   await ui.unmount()
 
   const terminal = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
-  expect(await terminal.find({ key: 'agent-self-0' })).toBe(undefined)
-  expect(await terminal.find({ key: 'card-self' })).not.toBe(undefined)
+  expect(await terminal.find({ key: 'agent-cc-o-0' })).toBe(undefined)
+  expect(await terminal.find({ key: 'card-cc-o' })).not.toBe(undefined)
   await terminal.unmount()
 })
 
@@ -1151,7 +1449,7 @@ test("the pane's own idle session heads the sessions it started, on the terminal
   const group = (await ui.find({ key: 'group-local_a' })) as Drawn | undefined
   expect(childrenOf(group).map(c => c.key)).toEqual(['head-local_a', 'card-local_a', 'card-local_b'])
   // This session is where the pointer already is: no Go.
-  expect(childrenOf(childrenOf(group)[0]).map(c => c.text)).toEqual(['Orchestrate the refresh · here', ''])
+  expect(childrenOf(childrenOf(group)[0]).map(c => c.text)).toEqual(['Orchestrate the refresh · here · ', 'erp', ''])
   expect(await ui.find({ key: 'head-go-local_a' })).toBe(undefined)
   expect(childrenOf((await ui.find({ key: 'group-local_o' })) as Drawn | undefined).map(c => c.key)).toEqual(['card-local_o'])
   await ui.unmount()
@@ -1159,7 +1457,177 @@ test("the pane's own idle session heads the sessions it started, on the terminal
   app.list = [listed('p', { title: 'Plan', state: 'idle' }), listed('c', { title: 'Batch', state: 'working', nestedUnder: 'local_p' })]
   await clock.advance(ASK)
   const terminal = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
-  expect((await terminal.find({ key: 'head-local_c' }))?.text).toBe('Plan')
+  expect((await terminal.find({ key: 'head-local_c' }))?.text).toBe('Plan · erp')
   expect(await terminal.find({ key: 'head-go-local_c' })).toBe(undefined)
   await terminal.unmount()
+})
+
+test('a press the app cannot be asked about is dropped after one try, the list in hand kept', async ($, on) => {
+  const { clock, status, files, app } = world(on)
+  // A terminal session: it reads the list the desktop sessions share, and cannot ask.
+  files.set(SHARED, {
+    text: JSON.stringify({ v: 1, at: T0, sessions: [shared('u', { title: 'Offer form', state: 'unread' }), shared('w', { title: 'Price list' })] }),
+    mtimeMs: T0,
+  })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'terminal', isInteractive: true })
+  await clock.advance(5 * SECOND)
+  expect(status.at(-1)).toBe('🟡1 🟢1')
+
+  const ui = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
+  await ui.press({ key: 'jump-local_u' })
+  await clock.settle()
+  await ui.unmount()
+  expect(status.at(-1)).toBe('🟡1')
+
+  // The one ask fails: the row is back, the other session never left, and nothing more is asked.
+  await clock.advance(8 * SECOND)
+  expect(asks(app.calls)).toBe(1)
+  expect(status.at(-1)).toBe('🟡1 🟢1')
+  await clock.advance(8 * SECOND)
+  expect(asks(app.calls)).toBe(1)
+  expect(status.at(-1)).toBe('🟡1 🟢1')
+})
+
+test('a group states its project once, and a branch shows only where it tells sessions apart', async ($, on) => {
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [
+    listed('p1', { title: 'Plan one', state: 'idle' }),
+    listed('a', { title: 'Alpha', state: 'working', nestedUnder: 'local_p1' }),
+    listed('b', { title: 'Beta', state: 'working', nestedUnder: 'local_p1' }),
+    listed('p2', { title: 'Plan two', state: 'idle' }),
+    listed('c', { title: 'Gamma', state: 'working', nestedUnder: 'local_p2' }),
+    listed('d', { title: 'Delta', state: 'working', nestedUnder: 'local_p2' }),
+    listed('t', { title: 'Top', state: 'working' }),
+    listed('k', { title: 'Kid', state: 'working', nestedUnder: 'local_t' }),
+  ]
+  // Three sessions of erp on two branches; the two of kb on one.
+  files.set(`${BOARD}/cc-a.json`, recordFile('a', {}, { branch: 'main' }))
+  files.set(`${BOARD}/cc-b.json`, recordFile('b', {}, { branch: 'feat-export' }))
+  files.set(`${BOARD}/cc-c.json`, recordFile('c', {}, { branch: 'main' }))
+  files.set(`${BOARD}/cc-d.json`, recordFile('d', {}, { project: 'kb', branch: 'main' }))
+  files.set(`${BOARD}/cc-t.json`, recordFile('t', {}, { project: 'kb', branch: 'main' }))
+  files.set(`${BOARD}/cc-k.json`, recordFile('k', {}, { project: 'kb', branch: 'main' }))
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  const headOf = async (key: string) => childrenOf((await ui.find({ key })) as Drawn | undefined).map(c => c.text)
+  const second = async (key: string) => childrenOf(linesOf((await ui.find({ key })) as Drawn | undefined).rest)[0]?.text
+  // One project under the header: named there, in its color, and not on the rows.
+  expect(await headOf('head-cc-a')).toEqual(['Plan one · ', 'erp', '', 'Go'])
+  const project = childrenOf((await ui.find({ key: 'head-cc-a' })) as Drawn | undefined)[1]
+  expect(typeof project?.props.color).toBe('string')
+  expect(project?.props.dimColor).toBe(undefined)
+  // erp is on two branches: each of its rows says which.
+  expect(await second('card-cc-a')).toBe('main ·  Build')
+  expect(await second('card-cc-b')).toBe('feat-export ·  Build')
+  // Two projects under the header: it names none, each row its own. kb is on one branch: none shown.
+  expect(await headOf('head-cc-c')).toEqual(['Plan two', '', 'Go'])
+  expect(await second('card-cc-c')).toBe('erp · main ·  Build')
+  expect(await second('card-cc-d')).toBe('kb ·  Build')
+  // No header: the top row names the project, the row under it does not.
+  expect(await second('card-cc-t')).toBe('kb ·  Build')
+  expect(await second('card-cc-k')).toBe(' Build')
+  // The headings: the working one in the bar's amber, by the theme's own token.
+  expect((await ui.find({ type: 'Text', text: 'In progress 6' }))?.props.color).toBe('warning')
+  await ui.unmount()
+})
+
+test('a finished row is one line, the rest behind the pointer; without a pointer a question keeps its line', async ($, on) => {
+  const { clock, files, app } = world(on)
+  app.self = SELF
+  app.list = [listed('q', { title: 'Offer form', state: 'unread' }), listed('r', { title: 'Invoice export', state: 'idle' })]
+  const ended = { endedAt: T0, toolCount: 2 }
+  const wrap = { recap: 'The form is in. Nothing is committed.', ask: 'Commit it?', actions: [], isBlocked: false, at: T0 }
+  files.set(`${BOARD}/cc-q.json`, recordFile('q', { ...ended, wrap }, { branch: 'feat-form', state: { status: 'idle', since: T0 } }))
+  files.set(`${BOARD}/cc-r.json`, recordFile('r', ended, { branch: 'main', state: { status: 'idle', since: T0 } }))
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  /** A finished row's first line as text, and the lines under it: whether each shows at rest, and its text. */
+  const lines = (card: unknown) => {
+    const { first, rest } = linesOf(card as Drawn | undefined)
+    return {
+      first: first.map(c => c.text),
+      under: childrenOf(rest).map(c => [c.props.display === 'none' ? 'hover' : 'rest', c.text]),
+    }
+  }
+
+  const ui = await $.ui.mount(paneAt(55))
+  await ui.press({ key: 'done-toggle' })
+  // Unread: the dot in the accent color, the title, its project, room, Go for the pointer, the time. Nothing under it at rest.
+  expect(lines(await ui.find({ key: 'done-cc-q' }))).toEqual({
+    first: ['●', 'Offer form', ' · ', 'erp', '', 'Go', 'just now'],
+    under: [['hover', 'erp · feat-form · took 0m · Commit it? · The form is…']],
+  })
+  const dot = linesOf((await ui.find({ key: 'done-cc-q' })) as Drawn | undefined).first[0]
+  expect([dot?.props.width, childrenOf(dot)[0]?.props.color]).toEqual([2, 'suggestion'])
+  // Read: no dot, and no word on either row says which is unread.
+  expect(lines(await ui.find({ key: 'done-cc-r' }))).toEqual({
+    first: ['Invoice export', ' · ', 'erp', '', 'Go', 'just now'],
+    under: [['hover', 'erp · main · took 0m']],
+  })
+  expect(await ui.find({ text: /unread$/ })).toBe(undefined)
+  await ui.unmount()
+
+  const terminal = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
+  await terminal.press({ key: 'done-toggle' })
+  // The question has a line; the row with none is its title alone. The two are on different branches.
+  // The first line has the project: the second opens with the branch.
+  expect(lines(await terminal.find({ key: 'done-cc-q' })).under).toEqual([['rest', 'feat-form · Commit it?']])
+  expect(lines(await terminal.find({ key: 'done-cc-r' })).under).toEqual([])
+  await terminal.unmount()
+})
+
+test('the finished section names a project once a group, and opened heads each parent once', async ($, on) => {
+  const { clock, app } = world(on)
+  app.self = SELF
+  const old = new Date(T0 - 120 * 60 * SECOND).toISOString()
+  app.list = [
+    listed('h', { title: 'Harbor', state: 'idle' }),
+    listed('k1', { title: 'Harbor one', state: 'unread', nestedUnder: 'local_h' }),
+    // Left unread two hours ago: folded, though its sibling is in view.
+    listed('k2', { title: 'Harbor two', state: 'unread', nestedUnder: 'local_h', lastActivityAt: old }),
+    listed('m', { title: 'Mast', state: 'idle' }),
+    listed('x', { title: 'Mast one', state: 'unread', nestedUnder: 'local_m' }),
+    listed('y', { title: 'Mast two', state: 'unread', nestedUnder: 'local_m', cwd: 'D:\\Code\\kb' }),
+    // A row of its own, with a child folded for its age.
+    listed('t', { title: 'Top', state: 'unread' }),
+    listed('c', { title: 'Top notes', state: 'unread', nestedUnder: 'local_t', lastActivityAt: old }),
+  ]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  const keysOf = async (key: string) => childrenOf((await ui.find({ key })) as Drawn | undefined).map(c => c.key)
+  const textsOf = async (key: string) => childrenOf((await ui.find({ key })) as Drawn | undefined).map(c => c.text)
+  const firstOf = async (key: string) => linesOf((await ui.find({ key })) as Drawn | undefined).first.map(c => c.text)
+  const heads = async () => ((await ui.findAll({ type: 'Box' })) as Drawn[]).filter(b => b.key?.startsWith('head-') === true).map(b => b.key)
+
+  // Folded: the rows that finished lately, grouped among themselves.
+  expect(await keysOf('group-local_k1')).toEqual(['head-local_k1', 'done-local_k1'])
+  expect(await ui.find({ key: 'done-local_k2' })).toBe(undefined)
+  expect(await ui.find({ key: 'done-local_c' })).toBe(undefined)
+  // One project under the header: after its title, in the project's color, not on the row.
+  expect(await textsOf('head-local_k1')).toEqual(['Harbor · ', 'erp', '', 'Go'])
+  const project = childrenOf((await ui.find({ key: 'head-local_k1' })) as Drawn | undefined)[1]
+  expect([typeof project?.props.color, project?.props.dimColor]).toEqual(['string', undefined])
+  expect(await firstOf('done-local_k1')).toEqual(['└', '●', 'Harbor one', '', 'Go', 'just now'])
+  // Two projects under the header: each row names its own.
+  expect(await textsOf('head-local_x')).toEqual(['Mast', '', 'Go'])
+  expect(await firstOf('done-local_x')).toEqual(['└', '●', 'Mast one', ' · ', 'erp', '', 'Go', 'just now'])
+  expect(await firstOf('done-local_y')).toEqual(['└', '●', 'Mast two', ' · ', 'kb', '', 'Go', 'just now'])
+  // No header: on the row itself, after the title, on the one line.
+  expect(await firstOf('done-local_t')).toEqual(['●', 'Top', ' · ', 'erp', '', 'Go', 'just now'])
+  expect(await heads()).toEqual(['head-local_x', 'head-local_k1'].sort())
+
+  await ui.press({ key: 'done-toggle' })
+  // Opened: still one header a parent, the folded sibling under the same one.
+  expect(await keysOf('group-local_k1')).toEqual(['head-local_k1', 'done-local_k1', 'done-local_k2'])
+  // The parent that is a row keeps its folded child under it, with no header of its own name.
+  expect(await keysOf('group-local_t')).toEqual(['done-local_t', 'done-local_c'])
+  expect(await firstOf('done-local_c')).toEqual(['└', '●', 'Top notes', '', 'Go', '120m ago'])
+  expect((await heads()).sort()).toEqual(['head-local_k1', 'head-local_x'])
+  await ui.unmount()
 })

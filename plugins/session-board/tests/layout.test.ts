@@ -8,21 +8,36 @@ import {
   INDENT_CELLS,
   MAX_INDENT_LEVELS,
   MINUTE,
+  READ_ASK_MS,
+  READ_SETTLE_MS,
+  UNREAD_SHOWN_MIN,
+  actionLine,
   agentLines,
   barSvg,
+  branchedProjects,
   buildBoard,
+  countHeading,
+  doneHeading,
+  doneHoverText,
   doneLine,
   groupsOf,
   headerLine,
+  headerParts,
   hoverLine,
   hoverText,
+  latestFirst,
+  pendingSeen,
   placeOf,
   placeRows,
+  readAskAt,
   sectionsOf,
+  statesProject,
   statusLine,
   textWidth,
+  titleParts,
   urgentLine,
   urgentText,
+  withSeen,
   workingLine,
 } from '../hooks/core'
 import { STRINGS } from '../hooks/i18n'
@@ -459,17 +474,491 @@ describe('subagents on hover', () => {
 })
 
 describe('the session the pane belongs to', () => {
-  test('is never among those that need you, in the pane or the status line', () => {
-    const rows = boardOf([app('a', { state: 'needs_input' }), app('b', { state: 'failed' }), app('c', { state: 'working' })])
-    const mine = rows.map(r => (r.title === 'c' ? r : { ...r, isSelf: r.title === 'a' }))
-    expect(sectionsOf(rows).urgent.map(r => r.title)).toEqual(['a', 'b'])
-    expect(sectionsOf(mine).urgent.map(r => r.title)).toEqual(['b'])
-    expect(statusLine(rows)).toBe('🔴1 ❌1 🟡1')
-    expect(statusLine(mine)).toBe('❌1 🟡1')
-    // Working, it shows as any other row.
-    const busy = rows.map(r => ({ ...r, isSelf: r.title === 'c' }))
-    expect(sectionsOf(busy).working.map(r => r.title)).toEqual(['c'])
-    expect(statusLine(busy)).toBe('🔴1 ❌1 🟡1')
+  const titles = (rows: readonly BoardRow[]) => {
+    const { urgent, working, done, fresh, folded } = sectionsOf(rows)
+    return [urgent, working, done, fresh, folded].map(section => section.map(r => r.title))
+  }
+  const all = () =>
+    boardOf([
+      app('a', { state: 'needs_input' }),
+      app('b', { state: 'failed' }),
+      app('c', { state: 'working' }),
+      app('d', { state: 'unread' }),
+    ])
+
+  test('has no row in any section, whatever its state', () => {
+    const rows = all()
+    expect(titles(rows)).toEqual([['a', 'b'], ['c'], ['d'], ['d'], []])
+    for (const mine of ['a', 'b', 'c', 'd']) {
+      const board = rows.map(r => ({ ...r, isSelf: r.title === mine }))
+      expect(titles(board).flat().includes(mine)).toBe(false)
+      // The others stay where they were.
+      expect(titles(board).flat().length).toBe(titles(rows).flat().length - (mine === 'd' ? 2 : 1))
+    }
+  })
+
+  test('is counted by the status line while it works or has finished, not while it needs you', () => {
+    const rows = all()
+    const mine = (title: string) => rows.map(r => ({ ...r, isSelf: r.title === title }))
+    expect(statusLine(rows)).toBe('🔴1 ❌1 🟡1 🟢1')
+    expect(statusLine(mine('a'))).toBe('❌1 🟡1 🟢1')
+    expect(statusLine(mine('b'))).toBe('🔴1 🟡1 🟢1')
+    expect(statusLine(mine('c'))).toBe('🔴1 ❌1 🟡1 🟢1')
+    expect(statusLine(mine('d'))).toBe('🔴1 ❌1 🟡1 🟢1')
+  })
+
+  test('running, it stands as the header of the rows it started', () => {
+    const rows = boardOf(
+      [
+        app('self', { title: 'Orchestrate the refresh', state: 'working' }),
+        app('a', { title: 'Batch one', parentId: 'local_self' }),
+        app('b', { title: 'Batch two', parentId: 'local_self' }),
+        app('o', { title: 'Another' }),
+      ],
+      'local_self',
+    )
+    expect(rows.find(r => r.isSelf)?.state).toBe('running')
+    const groups = groupsOf(sectionsOf(rows).working)
+    expect(drawnOf(groups)).toEqual([[null, '0 Another'], ['Orchestrate the refresh', '1 Batch one', '1 Batch two']])
+    expect(groups[1]?.header?.isSelf).toBe(true)
+  })
+})
+
+describe('the latest action', () => {
+  const ACTIONS = ['Bash: Rebuild and diff index.html before/after label move', 'Bash：重建 index.html 並比對標籤移動前後的差異']
+  const plan = { planAt: 2, planTotal: 7, planStep: 'Move the labels' }
+
+  test('waits for the pointer on a row whose second line names its step', () => {
+    const row = working({ action: 'Edit core.ts', actionMin: 0 })
+    const s = STRINGS.en
+    expect(actionLine({ ...row, ...plan }, s, 53, true)).toEqual({ text: 'Edit core.ts (just now)', isOnHover: true })
+    // No task list: the action is the only word on what the row does.
+    expect(actionLine(row, s, 53, true)).toEqual({ text: 'Edit core.ts (just now)', isOnHover: false })
+    // Stuck: where it stopped is the point.
+    expect(actionLine({ ...row, ...plan, state: 'stuck', sinceMin: 12 }, s, 53, true)).toEqual({ text: 'Edit core.ts', isOnHover: false })
+    // No hover on the surface: every row keeps the line.
+    expect(actionLine({ ...row, ...plan }, s, 53, false)).toEqual({ text: 'Edit core.ts (just now)', isOnHover: false })
+    expect(actionLine(working({ action: null }), s, 53, true)).toBe(null)
+  })
+
+  test("a subagent's word follows the same rule, and is left to the hover's own list", () => {
+    const row = working({ action: 'Reading the order flow', actionMin: null, isAgentAction: true })
+    expect(actionLine(row, STRINGS['zh-TW'], 53, true)).toEqual({ text: '代理：Reading the order flow', isOnHover: false })
+    expect(actionLine({ ...row, ...plan }, STRINGS['zh-TW'], 53, true)).toBe(null)
+    expect(actionLine({ ...row, ...plan, state: 'stuck' }, STRINGS.en, 53, true)).toEqual({ text: 'agent: Reading the order flow', isOnHover: false })
+    expect(actionLine({ ...row, ...plan }, STRINGS.en, 53, false)).toEqual({ text: 'agent: Reading the order flow', isOnHover: false })
+  })
+
+  test('fits every width, language and indent, at rest and on hover', () => {
+    const cases: Partial<BoardRow>[] = [{}, plan, { ...plan, state: 'stuck' }, { isAgentAction: true, actionMin: null }]
+    for (const language of LANGUAGES) {
+      const s = STRINGS[language]
+      for (const cols of WIDTHS) {
+        for (const indent of INDENTS) {
+          for (const action of ACTIONS) {
+            for (const over of cases) {
+              const line = actionLine(working({ action, actionMin: 3, ...over }), s, cols - indent, true)
+              expect(textWidth(line?.text ?? '') <= cols - indent).toBe(true)
+              expect(line?.text.startsWith(over.isAgentAction === true ? s.agentAction('').trimEnd() : 'Bash')).toBe(true)
+            }
+          }
+        }
+      }
+    }
+    expect(actionLine(working({ action: ACTIONS[1] ?? '', actionMin: 0, ...plan }), STRINGS['zh-TW'], 38, true)?.text).toBe(
+      'Bash：重建 index.html 並比對標籤移動…',
+    )
+  })
+})
+
+describe('the finished section', () => {
+  const finished = (oldMin: number | null = 60) => {
+    const rows = boardOf([
+      app('p', { title: 'Plan', state: 'unread' }),
+      app('c', { title: 'Child', state: 'unread', parentId: 'local_p' }),
+      app('u', { title: 'Unread', state: 'unread' }),
+      app('o', { title: 'Old', state: 'unread' }),
+      app('r', { title: 'Read', state: 'unread' }),
+      app('w', { title: 'Working' }),
+    ])
+    // Looked at since: the parent and one other, the latest of all. One was left unread long ago.
+    return rows.map(r => ({
+      ...r,
+      isUnread: r.state === 'done' && r.title !== 'Plan' && r.title !== 'Read',
+      sinceMin: r.title === 'Read' ? 0 : r.title === 'Old' ? oldMin : 5,
+    }))
+  }
+
+  test('keeps in view the unread rows that finished within the hour, and folds the rest', () => {
+    expect(UNREAD_SHOWN_MIN).toBe(60)
+    const { done, fresh, folded } = sectionsOf(finished())
+    expect(done.map(r => r.title)).toEqual(['Read', 'Plan', 'Child', 'Unread', 'Old'])
+    expect(fresh.map(r => r.title)).toEqual(['Child', 'Unread'])
+    // The read ones and the old unread one, by the order they had; it is unread still.
+    expect(folded.map(r => [r.title, r.isUnread])).toEqual([['Read', false], ['Plan', false], ['Old', true]])
+    // A parent that was read stands as a header over its unread child.
+    expect(drawnOf(groupsOf(fresh))).toEqual([['Plan', '1 Child'], [null, '0 Unread']])
+    expect(drawnOf(groupsOf(folded))).toEqual([[null, '0 Read'], [null, '0 Plan'], [null, '0 Old']])
+    // A minute short of the hour it is in view; with no time known it is not.
+    expect(sectionsOf(finished(59)).fresh.map(r => r.title)).toEqual(['Child', 'Unread', 'Old'])
+    expect(sectionsOf(finished(null)).fresh.map(r => r.title)).toEqual(['Child', 'Unread'])
+  })
+
+  test('nests an unread child under its unread parent', () => {
+    const rows = boardOf([app('p', { title: 'Plan', state: 'unread' }), app('c', { title: 'Child', state: 'unread', parentId: 'local_p' })])
+    expect(drawnOf(groupsOf(sectionsOf(rows).fresh))).toEqual([[null, '0 Plan', '1 Child']])
+  })
+
+  test('its heading counts every unread row, and offers the toggle only where a row is folded', () => {
+    const en = STRINGS.en
+    const zh = STRINGS['zh-TW']
+    expect(doneHeading(4, 1, false, en)).toEqual({ text: 'Finished 4 · 1 unread ▸', canToggle: true })
+    expect(doneHeading(4, 1, true, zh)).toEqual({ text: '已完成 4 · 1 未讀 ▾', canToggle: true })
+    // Nothing unread: as it was.
+    expect(doneHeading(3, 0, false, zh)).toEqual({ text: '已完成 3 ▸', canToggle: true })
+    // Everything unread and lately: all of it shows already.
+    expect(doneHeading(2, 2, false, en)).toEqual({ text: 'Finished 2 · 2 unread', canToggle: false })
+    expect(doneHeading(2, 2, true, zh, 0)).toEqual({ text: '已完成 2 · 2 未讀', canToggle: false })
+    // An unread row folded for its age still counts as unread, and waits behind the toggle.
+    expect(doneHeading(5, 4, false, zh, 3)).toEqual({ text: '已完成 5 · 4 未讀 ▸', canToggle: true })
+    expect(doneHeading(2, 2, false, en, 1)).toEqual({ text: 'Finished 2 · 2 unread ▸', canToggle: true })
+    const rows = finished()
+    const { done, folded } = sectionsOf(rows)
+    expect(doneHeading(done.length, done.filter(r => r.isUnread).length, false, en, folded.length).text).toBe('Finished 5 · 3 unread ▸')
+    const narrow = WIDTHS[0] ?? 0
+    for (const s of [en, zh]) {
+      // Beside it: the clear button.
+      expect(textWidth(doneHeading(99, 99, true, s, 9).text) + textWidth(s.clearDone) + 2 <= narrow).toBe(true)
+      expect(countHeading(s.needsYou, 12)).toBe(`${s.needsYou} 12`)
+      expect(textWidth(countHeading(s.inProgress, 120)) <= narrow).toBe(true)
+    }
+  })
+
+  test("a finished row's hover line says where it is, what it asked and how it summed up", () => {
+    const row = working({ state: 'done', project: 'erp', branch: 'main', elapsedMin: 3, added: 12, removed: 4, ask: 'Commit it?', recap: 'Done.' })
+    expect(doneHoverText(row, STRINGS.en)).toBe('erp · main · took 3m · +12 −4 · Commit it? · Done.')
+    expect(doneHoverText(working({ state: 'done', project: 'erp', elapsedMin: null }), STRINGS['zh-TW'])).toBe('erp')
+    expect(hoverLine(row, STRINGS.en, 78)).toEqual({ hasSteps: false, text: 'erp · main · took 3m · +12 −4 · Commit it? · Done.' })
+    const long = working({
+      state: 'done',
+      project: 'example-user.github.io',
+      branch: 'feature/2026_12_21_新增匯出報表功能欄位',
+      elapsedMin: 14,
+      ask: '要不要把匯出功能提交並開一個 pull request？',
+      recap: '匯出功能已完成，測試全部通過。',
+    })
+    for (const language of LANGUAGES) {
+      for (const cols of WIDTHS) {
+        for (const indent of INDENTS) {
+          const line = hoverLine(long, STRINGS[language], cols - indent)
+          expect(textWidth(line?.text ?? '') <= cols - indent).toBe(true)
+          expect(line?.text.startsWith('example-user.github.io')).toBe(true)
+        }
+      }
+    }
+  })
+})
+
+describe('the finished section, opened', () => {
+  /** How long ago each finished, and whether it was looked at since. */
+  const AGES: Record<string, [number, boolean]> = {
+    Atlas: [5, true],
+    'Atlas notes': [70, false],
+    'Batch one': [8, true],
+    'Batch two': [120, true],
+    'Harbor one': [10, true],
+    'Harbor two': [90, true],
+    'Harbor three': [100, true],
+  }
+  const finished = () =>
+    boardOf(
+      [
+        // A row of its own, with a child that was read long ago.
+        app('p', { title: 'Atlas', state: 'unread' }),
+        app('n', { title: 'Atlas notes', state: 'unread', parentId: 'local_p' }),
+        // The pane's own session, and one that is idle: neither has a row.
+        app('self', { title: 'Orchestrate', state: 'idle' }),
+        app('b1', { title: 'Batch one', state: 'unread', parentId: 'local_self' }),
+        app('b2', { title: 'Batch two', state: 'unread', parentId: 'local_self' }),
+        app('h', { title: 'Harbor', state: 'idle' }),
+        app('h1', { title: 'Harbor one', state: 'unread', parentId: 'local_h' }),
+        app('h2', { title: 'Harbor two', state: 'unread', parentId: 'local_h' }),
+        app('h3', { title: 'Harbor three', state: 'unread', parentId: 'local_h' }),
+      ],
+      'local_self',
+    ).map(r => ({ ...r, sinceMin: AGES[r.title]?.[0] ?? 0, isUnread: AGES[r.title]?.[1] ?? false }))
+
+  /** No parent heads two groups, and none is both a header and a row. */
+  const isOncePerParent = (groups: Group[]) => {
+    const heads = groups.flatMap(g => (g.header === null ? [] : [g.header.parentId]))
+    const rows = new Set(groups.flatMap(g => g.rows.map(p => p.row.hostSessionId)))
+    return new Set(heads).size === heads.length && heads.every(id => !rows.has(id))
+  }
+
+  test('folded, lists the unread rows that finished lately, grouped among themselves', () => {
+    const groups = latestFirst(groupsOf(sectionsOf(finished()).fresh))
+    expect(drawnOf(groups)).toEqual([[null, '0 Atlas'], ['Orchestrate', '1 Batch one'], ['Harbor', '1 Harbor one']])
+    expect(isOncePerParent(groups)).toBe(true)
+  })
+
+  test('opened, gives each parent one header, or its own row with its children under it', () => {
+    const { done, fresh, folded } = sectionsOf(finished())
+    const groups = latestFirst(groupsOf(done))
+    expect(drawnOf(groups)).toEqual([
+      // A row itself: the child folded for its age sits under it, not under a header of its name.
+      [null, '0 Atlas', '1 Atlas notes'],
+      // Children on both sides of the hour, under one header.
+      ['Orchestrate', '1 Batch one', '1 Batch two'],
+      ['Harbor', '1 Harbor one', '1 Harbor two', '1 Harbor three'],
+    ])
+    expect(isOncePerParent(groups)).toBe(true)
+    // The two lists drawn one after the other would head a parent twice.
+    expect(isOncePerParent([...groupsOf(fresh), ...groupsOf(folded)])).toBe(false)
+  })
+
+  test('orders the groups by their latest finish, a group keeping its own order', () => {
+    const rows = boardOf([
+      app('o', { title: 'Old plan', state: 'unread' }),
+      app('c', { title: 'New child', state: 'unread', parentId: 'local_o' }),
+      app('m', { title: 'Mid', state: 'unread' }),
+      app('z', { title: 'Last', state: 'unread' }),
+    ]).map(r => ({ ...r, sinceMin: { 'Old plan': 200, 'New child': 2, Mid: 50, Last: null }[r.title] ?? null }))
+    // By its own finish the parent is last, and its group with it.
+    expect(drawnOf(groupsOf(sectionsOf(rows).done))).toEqual([[null, '0 Last'], [null, '0 Mid'], [null, '0 Old plan', '1 New child']])
+    // By the group's latest finish it is ahead; a finish with no time known counts as just now.
+    expect(drawnOf(latestFirst(groupsOf(sectionsOf(rows).done)))).toEqual([[null, '0 Last'], [null, '0 Old plan', '1 New child'], [null, '0 Mid']])
+  })
+
+  test('the other sections head a parent once too', () => {
+    const rows = boardOf([
+      app('p', { title: 'Plan', state: 'needs_input' }),
+      app('a', { title: 'A', parentId: 'local_p' }),
+      app('b', { title: 'B', state: 'needs_input', parentId: 'local_p' }),
+      app('c', { title: 'C', parentId: 'local_p' }),
+      app('i', { title: 'Idle', state: 'idle' }),
+      app('d', { title: 'D', parentId: 'local_i' }),
+      app('e', { title: 'E', state: 'failed', parentId: 'local_i' }),
+      app('f', { title: 'F', parentId: 'local_i' }),
+      app('g', { title: 'G', parentId: 'local_d' }),
+    ])
+    const { urgent, working } = sectionsOf(rows)
+    expect(drawnOf(groupsOf(urgent))).toEqual([['Idle', '1 E'], [null, '0 Plan', '1 B']])
+    expect(drawnOf(groupsOf(working))).toEqual([['Plan', '1 A', '1 C'], ['Idle', '1 D', '2 G', '1 F']])
+    expect(isOncePerParent(groupsOf(urgent))).toBe(true)
+    expect(isOncePerParent(groupsOf(working))).toBe(true)
+  })
+})
+
+describe('the project on a finished line', () => {
+  const TITLES = ['Offer form', 'Rework the quarterly report export and its tests', '把季報匯出功能重新整理並補上所有測試與文件']
+  const PROJECTS = ['erp', 'atlas-web-console', 'claude-session-board']
+
+  test('gives way before the title, and is left out rather than cut to a stub', () => {
+    for (const cols of [10, 20, ...WIDTHS]) {
+      for (const title of TITLES) {
+        for (const project of PROJECTS) {
+          const parts = titleParts(title, project, cols)
+          expect(textWidth(parts.title + parts.sep + parts.project) <= cols).toBe(true)
+          // While any of the project shows, the title is whole.
+          expect(parts.project === '' || parts.title === title).toBe(true)
+          expect(parts.project === '' || parts.project === project || textWidth(parts.project) >= 6).toBe(true)
+          expect(parts.sep).toBe(parts.project === '' ? '' : ' · ')
+        }
+      }
+    }
+    expect(titleParts('Offer form', 'erp', 30)).toEqual({ title: 'Offer form', sep: ' · ', project: 'erp' })
+    expect(titleParts('Offer form', 'atlas-web-console', 24)).toEqual({ title: 'Offer form', sep: ' · ', project: 'atlas-web-…' })
+    expect(titleParts('Offer form', 'atlas-web-console', 17)).toEqual({ title: 'Offer form', sep: '', project: '' })
+    expect(titleParts(TITLES[2] ?? '', 'erp', 30)).toEqual({ title: '把季報匯出功能重新整理並補上…', sep: '', project: '' })
+    expect(titleParts('Offer form', null, 30)).toEqual({ title: 'Offer form', sep: '', project: '' })
+  })
+
+  test("a header there keeps its title too, the mark whole, at every width and language", () => {
+    for (const language of LANGUAGES) {
+      const s = STRINGS[language]
+      for (const cols of WIDTHS) {
+        for (const control of [0, 8]) {
+          for (const isSelf of [false, true]) {
+            for (const title of TITLES) {
+              for (const project of PROJECTS) {
+                const parts = headerParts({ parentId: 'local_p', title, isSelf }, project, s, cols, control, true)
+                expect(textWidth(parts.title + parts.mark + parts.sep + parts.project) <= cols - control).toBe(true)
+                expect(parts.mark).toBe(isSelf ? ` · ${s.here}` : '')
+                expect(parts.project === '' || parts.title === title).toBe(true)
+              }
+            }
+          }
+        }
+      }
+    }
+    const head = { parentId: 'local_p', title: TITLES[1] ?? '', isSelf: false }
+    // In the working section the title gives way first; here the project does.
+    expect(headerParts(head, 'erp', STRINGS.en, 38).project).toBe('erp')
+    expect(headerParts(head, 'erp', STRINGS.en, 38, 0, true)).toEqual({ title: 'Rework the quarterly report export an…', mark: '', sep: '', project: '' })
+    expect(headerParts({ ...head, title: 'Harbor', isSelf: true }, 'erp', STRINGS['zh-TW'], 38, 0, true)).toEqual({
+      title: 'Harbor',
+      mark: ' · 這裡',
+      sep: ' · ',
+      project: 'erp',
+    })
+  })
+
+  test('the second line a question keeps on the terminal leaves the project to the first', () => {
+    const row = working({ state: 'done', project: 'erp', ask: 'Commit the export and open a pull request for it?' })
+    expect(doneLine(row, BARE, 30, false)).toEqual({ place: '', ask: 'Commit the export and open a …' })
+    expect(doneLine(row, { branch: 'main', marks: '' }, 30, false)).toEqual({ place: 'main', ask: ' · Commit the export and …' })
+    for (const cols of WIDTHS) {
+      for (const indent of INDENTS) {
+        const line = doneLine(row, { branch: BRANCHES[1] ?? '', marks: '' }, cols - indent, false)
+        expect(textWidth(line.place + line.ask) <= cols - indent).toBe(true)
+        expect(line.place.startsWith('erp')).toBe(false)
+      }
+    }
+  })
+})
+
+describe('the branch at rest', () => {
+  const on = (title: string, project: string, branch: string | null) => working({ title, project, branch })
+
+  test('shows only where sessions of one project are on different branches', () => {
+    // Every session of the project on one branch: the hover line has it.
+    expect([...branchedProjects([on('a', 'erp', 'main'), on('b', 'erp', 'main'), on('c', 'kb', 'feat')])]).toEqual([])
+    expect([...branchedProjects([on('a', 'erp', 'main'), on('b', 'erp', 'feat'), on('c', 'kb', 'main')])]).toEqual(['erp'])
+    // A branch not known tells nothing apart.
+    expect([...branchedProjects([on('a', 'erp', 'main'), on('b', 'erp', null)])]).toEqual([])
+    expect([...branchedProjects([on('a', 'erp', 'feat')])]).toEqual([])
+    expect([...branchedProjects([])]).toEqual([])
+  })
+})
+
+describe('the project, stated once a group', () => {
+  const kb = { cwd: 'D:\\Code\\kb' }
+  const flags = (groups: Group[]) => groups.map(g => [g.project, ...g.rows.map(p => `${p.row.title}:${statesProject(g, p)}`)])
+
+  test('goes on the header when its rows share one, and stays on the rows when they do not', () => {
+    const same = boardOf([app('p', { title: 'Plan', state: 'idle' }), app('a', { title: 'A', parentId: 'local_p' }), app('b', { title: 'B', parentId: 'local_p' })])
+    expect(flags(groupsOf(sectionsOf(same).working))).toEqual([['erp', 'A:false', 'B:false']])
+    const mixed = boardOf([app('p', { title: 'Plan', state: 'idle' }), app('a', { title: 'A', parentId: 'local_p' }), app('b', { title: 'B', parentId: 'local_p', ...kb })])
+    expect(flags(groupsOf(sectionsOf(mixed).working))).toEqual([[null, 'A:true', 'B:true']])
+  })
+
+  test('is on the top row of a group without a header, and on a child of another project', () => {
+    const rows = boardOf([
+      app('p', { title: 'Plan' }),
+      app('a', { title: 'A', parentId: 'local_p' }),
+      app('b', { title: 'B', parentId: 'local_p', ...kb }),
+      app('g', { title: 'G', parentId: 'local_a' }),
+      app('o', { title: 'Other' }),
+    ])
+    expect(flags(groupsOf(sectionsOf(rows).working))).toEqual([
+      ['erp', 'Other:true'],
+      ['erp', 'Plan:true', 'A:false', 'G:false', 'B:true'],
+    ])
+  })
+
+  test("the header's line fits every width with the project, the title giving way first", () => {
+    const titles = ['Plan the refresh', 'Refresh the session board for the new release and write it up', '把 session 看板翻新到新版並補上所有測試與文件']
+    const projects = ['erp', 'example-user.github.io', 'claude-session-board']
+    for (const language of LANGUAGES) {
+      const s = STRINGS[language]
+      for (const cols of WIDTHS) {
+        for (const control of [0, 8]) {
+          for (const isSelf of [false, true]) {
+            for (const title of titles) {
+              for (const project of projects) {
+                const parts = headerParts({ parentId: 'local_p', title, isSelf }, project, s, cols, control)
+                expect(textWidth(parts.title + parts.mark + parts.sep + parts.project) <= cols - control).toBe(true)
+                expect(parts.mark).toBe(isSelf ? ` · ${s.here}` : '')
+                // The project is whole wherever the title can keep a dozen cells beside it.
+                expect(parts.project === project || parts.project === '' || textWidth(parts.title) <= 12).toBe(true)
+                expect(parts.sep).toBe(parts.project === '' ? '' : ' · ')
+              }
+            }
+          }
+        }
+      }
+    }
+    const head = { parentId: 'local_p', title: 'Plan the refresh', isSelf: false }
+    expect(headerParts(head, 'erp', STRINGS.en, 53)).toEqual({ title: 'Plan the refresh', mark: '', sep: ' · ', project: 'erp' })
+    expect(headerParts(head, null, STRINGS.en, 53)).toEqual({ title: 'Plan the refresh', mark: '', sep: '', project: '' })
+    expect(headerParts({ ...head, title: titles[2] ?? '', isSelf: true }, 'erp', STRINGS['zh-TW'], 38)).toEqual({
+      title: '把 session 看板翻新到新…',
+      mark: ' · 這裡',
+      sep: ' · ',
+      project: 'erp',
+    })
+  })
+
+  test('a row whose group stated it opens with its bar, the step given the room', () => {
+    const row = working({ project: 'example-user.github.io', planAt: 6, planTotal: 7, planStep: '無頭瀏覽器操作並確認每一個連結都能開啟' })
+    for (const language of LANGUAGES) {
+      const s = STRINGS[language]
+      for (const cols of WIDTHS) {
+        for (const indent of INDENTS) {
+          for (const tags of [BARE, { branch: 'main', marks: '' }, { branch: BRANCHES[1] ?? '', marks: ` · ${s.terminal}` }]) {
+            const bare = workingLine(row, s, tags, cols - indent, true, false)
+            const full = workingLine(row, s, tags, cols - indent, true)
+            expect(textWidth(bare.project + bare.tags + bare.sep + bare.detail) + bare.barCells <= cols - indent).toBe(true)
+            expect(bare.project).toBe('')
+            expect(bare.tags.startsWith(' · ')).toBe(false)
+            expect(bare.sep).toBe(bare.tags === '' ? '' : ' · ')
+            expect(bare.detail.startsWith(' 6/7')).toBe(true)
+            expect(textWidth(bare.detail) >= textWidth(full.detail)).toBe(true)
+          }
+        }
+      }
+    }
+    expect(workingLine(row, STRINGS['zh-TW'], BARE, 51, true, false)).toEqual({
+      project: '',
+      tags: '',
+      sep: '',
+      detail: ' 6/7 無頭瀏覽器操作並確認每一個連結都能開…',
+      barCells: BAR_CELLS,
+    })
+    expect(workingLine(row, STRINGS['zh-TW'], BARE, 51, true).detail).toBe(' 6/7 無頭瀏覽器操作…')
+    // A row that needs you: nothing left of the line that says where it is.
+    const asked = working({ state: 'waiting', waitingTool: 'Bash' })
+    expect(urgentLine(asked, STRINGS.en, BARE, 53, false)).toEqual({ project: '', tags: '', reason: 'waiting for approval: Bash' })
+    expect(urgentLine(asked, STRINGS.en, { branch: 'main', marks: '' }, 53, false).tags).toBe('main')
+  })
+})
+
+describe('an unread session gone to from the pane', () => {
+  const PRESS = T0 + 5000
+  const apps = [app('u', { state: 'unread' }), app('v', { state: 'unread' }), app('w')]
+  const states = (list: AppSession[] | null) => list?.map(one => one.state)
+
+  test('counts as looked at until the app is heard after the press', () => {
+    const seen = new Map([['local_u', PRESS]])
+    // The list in hand was read before the press, or too soon after it.
+    expect(states(withSeen(apps, seen, T0))).toEqual(['idle', 'unread', 'working'])
+    expect(states(withSeen(apps, seen, PRESS + READ_SETTLE_MS - 1))).toEqual(['idle', 'unread', 'working'])
+    // An answer from after it is believed: still unread, it shows again.
+    expect(states(withSeen(apps, seen, PRESS + READ_SETTLE_MS))).toEqual(['unread', 'unread', 'working'])
+    expect(withSeen(apps, new Map(), T0)).toBe(apps)
+    expect(withSeen(null, seen, T0)).toBe(null)
+    // On the board: a session without the mod leaves it, as it will once the app says read.
+    const board = (at: number) => boardOf(withSeen(apps, seen, at) ?? []).map(r => r.title)
+    expect(board(T0)).toEqual(['w', 'v'])
+    expect(board(PRESS + READ_SETTLE_MS)).toEqual(['w', 'u', 'v'])
+  })
+
+  test('is asked about once, a few seconds on, and not at all once an answer came', () => {
+    const seen = new Map([
+      ['local_u', PRESS],
+      ['local_v', PRESS + 1000],
+    ])
+    // One ask serves both presses, after the later one.
+    expect(readAskAt(seen, T0)).toBe(PRESS + 1000 + READ_ASK_MS)
+    expect([...pendingSeen(seen, T0).keys()]).toEqual(['local_u', 'local_v'])
+    // An answer that settles the first press leaves the second.
+    expect([...pendingSeen(seen, PRESS + READ_SETTLE_MS).keys()]).toEqual(['local_v'])
+    expect(readAskAt(seen, PRESS + READ_SETTLE_MS)).toBe(PRESS + 1000 + READ_ASK_MS)
+    // An answer after both: nothing left to ask.
+    expect(pendingSeen(seen, PRESS + 1000 + READ_SETTLE_MS).size).toBe(0)
+    expect(readAskAt(seen, PRESS + 1000 + READ_SETTLE_MS)).toBe(null)
+    expect(readAskAt(new Map(), T0)).toBe(null)
+    expect(READ_ASK_MS > READ_SETTLE_MS).toBe(true)
   })
 })
 
@@ -580,6 +1069,16 @@ describe('a parent with no row in the section', () => {
     // Finished and so not listed itself, it still heads the finished ones it started.
     const done = boardOf([app('self', { title: 'Orchestrate', state: 'unread' }), app('d', { title: 'Batch', state: 'unread', parentId: 'local_self' })], 'local_self')
     expect(drawnOf(groupsOf(sectionsOf(done).done.filter(r => !r.isSelf)))).toEqual([['Orchestrate', '1 Batch']])
+  })
+
+  test('a session that heads its children in one section is a plain row in its own', () => {
+    // Finished itself while a child still runs: a header there, a row here, never under its own name.
+    const rows = boardOf([app('p', { title: 'Plan', state: 'unread' }), app('c', { title: 'Batch', parentId: 'local_p' })])
+    const { working: busy, fresh } = sectionsOf(rows)
+    expect(drawnOf(groupsOf(busy))).toEqual([['Plan', '1 Batch']])
+    expect(drawnOf(groupsOf(fresh))).toEqual([[null, '0 Plan']])
+    // One that names itself as its parent gets no header either.
+    expect(drawnOf(groupsOf(sectionsOf(boardOf([app('q', { title: 'Loop', parentId: 'local_q' })])).working))).toEqual([[null, '0 Loop']])
   })
 
   test('two rows that name each other get no header', () => {

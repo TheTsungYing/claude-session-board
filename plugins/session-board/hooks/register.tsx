@@ -23,8 +23,10 @@ import {
   PID_CHECK_MS,
   POLL_MS,
   SELF_POLL_MS,
+  UNREAD_DOT,
+  UNREAD_DOT_CELLS,
   LANGUAGES,
-  actionText,
+  actionLine,
   agentIdsOf,
   agentLines,
   appSessionsOf,
@@ -33,21 +35,25 @@ import {
   bandRows,
   barOf,
   barSvg,
+  branchedProjects,
   buildBoard,
   assignColors,
   colorsOf,
   continuesTurn,
+  countHeading,
   countsText,
+  doneHeading,
   doneLine,
   fit,
   fitParts,
   groupsOf,
-  headerLine,
+  headerParts,
   hoverLine,
   isReportTool,
   isSharedFresh,
   jitterOf,
   joinPath,
+  latestFirst,
   lineDelta,
   metaText,
   newRecord,
@@ -63,25 +69,27 @@ import {
   parseSessionEntry,
   parseSettings,
   parseSharedApp,
+  pendingSeen,
   planChangeOf,
   progressOf,
   progressText,
   projectFromGitDir,
   projectOf,
+  readAskAt,
   readConfig,
   restText,
   sectionsOf,
   sharedAppText,
-  sharedProjects,
   staleFiles,
   statesOf,
+  statesProject,
   statusLine,
   stuckChoices,
   tempPathOf,
   textWidth,
+  titleParts,
   transitions,
   unlistedEntries,
-  unreadCount,
   urgentLine,
   urgentText,
   waitingText,
@@ -89,6 +97,7 @@ import {
   withEngineState,
   withLines,
   withPlanChange,
+  withSeen,
   withSetting,
   withToolStart,
   withTurnStart,
@@ -162,7 +171,7 @@ export const register: Register = (on, options) => {
   let syncId: (() => Promise<void>) | null = null
   let refreshBranch: (() => Promise<void>) | null = null
   let dismiss: (() => Promise<void>) | null = null
-  let jumpTo: ((to: Pick<BoardRow, 'link' | 'hostSessionId'>) => Promise<void>) | null = null
+  let jumpTo: ((to: Pick<BoardRow, 'link' | 'hostSessionId'> & { isUnread?: boolean }) => Promise<void>) | null = null
   let changeSetting: ((field: keyof Settings, value: string) => Promise<Settings | null>) | null = null
 
   // A board written before settings existed (an older copy, or state kept over a reload) has none.
@@ -311,7 +320,8 @@ export const register: Register = (on, options) => {
     // Files of the board folder and the sessions folder, read again only when changed.
     const cache = new Map<string, { mtimeMs: number; size: number; value: unknown }>()
     const readAll = async <T,>(folder: string, parse: (text: string) => T | null, skip: (name: string) => boolean) => {
-      const entries = (await $.fs.list(folder)).filter(f => f.kind === 'file' && f.name.endsWith('.json') && !skip(f.name))
+      const all = await $.fs.list(folder)
+      const entries = all.filter(f => f.kind === 'file' && f.name.endsWith('.json') && !skip(f.name))
       const values: T[] = []
       for (const entry of entries) {
         const path = joinPath(folder, entry.name)
@@ -334,7 +344,7 @@ export const register: Register = (on, options) => {
         cache.set(path, { mtimeMs: entry.mtimeMs, size: entry.size, value })
         if (value !== null) values.push(value)
       }
-      return { values, count: entries.length }
+      return { values, count: entries.length, all }
     }
 
     const livePids = async (): Promise<Set<number> | null> => {
@@ -355,6 +365,7 @@ export const register: Register = (on, options) => {
     let shownStatus: string | undefined
     let shownBoard = ''
     let isPolling = false
+    let isPollWanted = false
     let selfEntry: SessionEntry | null = null
 
     // The desktop app's own session list, the board's first source; null
@@ -368,6 +379,10 @@ export const register: Register = (on, options) => {
     // The app's answer about this session, asked again only now and then.
     let selfApp: AppSession | null = null
     let selfDueAt = 0
+    // Unread sessions the person went to from this pane, until the app is heard on them.
+    let seen = new Map<string, number>()
+    // The shared list's file as last looked at: another session's rewrite is read at once.
+    let sharedStamp = ''
     const appPath = joinPath(dir, APP_FILE)
     const ask = async (tool: string, args: Record<string, unknown>): Promise<string | null> => {
       try {
@@ -399,40 +414,49 @@ export const register: Register = (on, options) => {
       }
     }
 
-    poll = async () => {
-      if (isPolling) return
-      isPolling = true
-      try {
+    const pollOnce = async () => {
+      {
         // This session's subagents first, so its own row is as new as the rest.
         await readAgents?.()
         const at = await $.clock.now()
         // Another session's settings reach this one here.
         await loadSettings()
 
-        if (at >= appDueAt) {
+        // Go pressed on an unread row: the app is asked once, a few seconds on,
+        // unless an answer it gave since the press is at hand already.
+        const followAt = readAskAt(seen, appAt)
+        const isFollowUp = followAt !== null && at >= followAt
+        if (at >= appDueAt || isFollowUp) {
           const jitter = jitterOf(record?.sessionId ?? '')
           const self = await askSelf(at)
           const shared = await readShared()
-          if (isSharedFresh(shared, at)) {
+          if (isSharedFresh(shared, at) && !(isFollowUp && readAskAt(seen, shared.at) !== null)) {
             // Another session asked not long ago: its answer, with this session added, is the list.
             app = appSessionsOf(shared.sessions, self)
             appAt = shared.at
             appFailures = 0
             appDueAt = shared.at + APP_POLL_MS + jitter
           } else {
-            app = appSessionsOf(parseAppSessions(await ask('list_sessions', { limit: APP_LIMIT })), self)
-            appAt = await $.clock.now()
-            if (app !== null) {
-              try {
-                await writeFile(appPath, sharedAppText({ at: appAt, sessions: app }))
-              } catch {
-                // The others ask for themselves until a write lands.
+            const answer = appSessionsOf(parseAppSessions(await ask('list_sessions', { limit: APP_LIMIT })), self)
+            if (answer === null && at < appDueAt) {
+              // Only the press asked, and the app could not say: the list in
+              // hand stands, and the press is dropped rather than asked about again.
+              seen = new Map()
+            } else {
+              app = answer
+              appAt = await $.clock.now()
+              if (app !== null) {
+                try {
+                  await writeFile(appPath, sharedAppText({ at: appAt, sessions: app }))
+                } catch {
+                  // The others ask for themselves until a write lands.
+                }
               }
+              // A failed ask is repeated on the next poll, a few times; where no
+              // desktop app hosts the session every ask fails, and it is asked rarely.
+              appFailures = app === null ? appFailures + 1 : 0
+              appDueAt = at + (app === null && appFailures < APP_FAILURES ? POLL_MS : APP_POLL_MS + jitter)
             }
-            // A failed ask is repeated on the next poll, a few times; where no
-            // desktop app hosts the session every ask fails, and it is asked rarely.
-            appFailures = app === null ? appFailures + 1 : 0
-            appDueAt = at + (app === null && appFailures < APP_FAILURES ? POLL_MS : APP_POLL_MS + jitter)
           }
           // The id the app knows this session by joins its record to the app's list.
           const known = selfAppId
@@ -451,7 +475,23 @@ export const register: Register = (on, options) => {
         let records: ModRecord[] = []
         let dismissedAt = 0
         try {
-          records = (await readAll(dir, parseModRecord, name => name.startsWith('_'))).values
+          const listed = await readAll(dir, parseModRecord, name => name.startsWith('_'))
+          records = listed.values
+          // The shared list rewritten since it was last looked at: another
+          // session asked the app, and what it heard is taken up now, not
+          // when this session's own turn to ask comes.
+          const file = listed.all.find(f => f.name === APP_FILE)
+          const stamp = file === undefined ? '' : `${file.mtimeMs}:${file.size}`
+          if (stamp !== sharedStamp) {
+            sharedStamp = stamp
+            const shared = await readShared()
+            if (isSharedFresh(shared, at) && shared.at > appAt) {
+              app = appSessionsOf(shared.sessions, selfApp === null ? null : { ...selfApp, state: null })
+              appAt = shared.at
+              appFailures = 0
+              appDueAt = shared.at + APP_POLL_MS + jitterOf(record?.sessionId ?? '')
+            }
+          }
           if (await $.fs.exists(joinPath(dir, DISMISSED_FILE))) {
             dismissedAt = parseDismissed(await $.fs.read(joinPath(dir, DISMISSED_FILE)))
           }
@@ -470,8 +510,9 @@ export const register: Register = (on, options) => {
           alive = await livePids()
         }
 
+        seen = pendingSeen(seen, appAt)
         const rows = buildBoard({
-          app,
+          app: withSeen(app, seen, appAt),
           appAt,
           selfAppId,
           sessions,
@@ -517,6 +558,21 @@ export const register: Register = (on, options) => {
           shownStatus = text
           $.ui.status(text)
         }
+      }
+    }
+
+    // One poll at a time; one asked for meanwhile runs right after it.
+    poll = async () => {
+      if (isPolling) {
+        isPollWanted = true
+        return
+      }
+      isPolling = true
+      try {
+        do {
+          isPollWanted = false
+          await pollOnce()
+        } while (isPollWanted)
       } finally {
         isPolling = false
       }
@@ -528,6 +584,11 @@ export const register: Register = (on, options) => {
     }
 
     jumpTo = async to => {
+      // An unread session gone to counts as looked at here at once; the app says so later.
+      if (to.isUnread === true && to.hostSessionId !== null) {
+        seen = new Map(seen).set(to.hostSessionId, await $.clock.now())
+        quietly(poll?.())
+      }
       // The app's own link where it gave one; else the same link built from the id.
       const url = to.link ?? `claude://claude.ai/epitaxy/${to.hostSessionId}`
       try {
@@ -853,12 +914,12 @@ export const register: Register = (on, options) => {
     const view = await read($, board)
     const st = settingsOf(view)
     const s = STRINGS[st.language]
-    const { urgent, working, done: finished } = sectionsOf(view.rows)
-    // This session finished is the one on screen: listing it says nothing.
-    const done = finished.filter(r => !r.isSelf)
-    const unread = unreadCount(done)
-    const shared = sharedProjects(view.rows)
+    // The pane's own session is in no section: it is the one on screen.
+    const { urgent, working, done, fresh, folded } = sectionsOf(view.rows)
+    const others = view.rows.filter(r => !r.isSelf)
+    const branched = branchedProjects(others)
     const isDoneOpen = await read($, doneOpen)
+    const heading = doneHeading(done.length, done.filter(r => r.isUnread).length, isDoneOpen, s, folded.length)
     const isSettingsOpen = await read($, settingsOpen)
 
     const bar = (row: BoardRow) => {
@@ -884,13 +945,20 @@ export const register: Register = (on, options) => {
     // The title, cut to `room`. On desktop it is text, lined up with the lines
     // under it, and Go shows at the right while the pointer is on the row; a
     // Button's inset would push it off. Elsewhere pressing the title switches.
-    const title = (row: BoardRow, room: number, dim = false) =>
+    // A finished row's title is quieter: plain where nobody has looked at it yet, dim once read.
+    const title = (row: BoardRow, room: number, tone: 'bold' | 'plain' | 'dim' = 'bold') =>
       isDesktop || !canJump(row) ? (
-        <Text bold={!dim} dimColor={dim}>
+        <Text bold={tone === 'bold'} dimColor={tone === 'dim'}>
           {fit(row.title, room)}
         </Text>
       ) : (
-        <Button key={`jump-${row.sessionId}`} plain dimColor={dim} label={fit(row.title, room)} onPress={jump(row)} />
+        <Button
+          key={`jump-${row.sessionId}`}
+          plain
+          dimColor={tone === 'dim'}
+          label={fit(row.title, room)}
+          onPress={jump(row)}
+        />
       )
     const goOnHover = (row: BoardRow) =>
       isDesktop && canJump(row) ? (
@@ -900,13 +968,10 @@ export const register: Register = (on, options) => {
       ) : null
     // Cells the hover's Go takes beside a title.
     const goCells = (row: BoardRow) => (isDesktop && canJump(row) ? BUTTON_CELLS : 0)
-    // Branch when the project shows more than once, and where the row is.
+    // The branch where the project's sessions are on different ones, and where the row is.
     const tagsOf = (row: BoardRow): Tags => ({
-      branch: shared.has(row.project) ? row.branch : null,
-      marks: [row.isSelf ? s.here : null, row.isTerminal ? s.terminal : null, row.isUnread ? s.unread : null]
-        .filter((t): t is string => t !== null)
-        .map(t => ` · ${t}`)
-        .join(''),
+      branch: branched.has(row.project) ? row.branch : null,
+      marks: row.isTerminal ? ` · ${s.terminal}` : '',
     })
 
     // A row that sits under the one above it is moved right as a whole: its
@@ -922,7 +987,15 @@ export const register: Register = (on, options) => {
     const leftOf = (indent: number) => Math.max(0, indent - INDENT_CELLS)
     const restOf = (indent: number) => Math.min(indent, INDENT_CELLS)
 
-    // Shown while the pointer is on the row (desktop): the steps, then branch and lines changed.
+    // Shown while the pointer is on the row (desktop): the latest action of a
+    // row whose second line already names its step.
+    const actionOnHover = (text: string) => (
+      <Box display="none" hover={{ display: 'flex' }}>
+        <Text dimColor>{text}</Text>
+      </Box>
+    )
+
+    // Shown with it: the steps, then branch and lines changed.
     const hover = (placed: Placed, room: number) => {
       if (!isDesktop) return null
       const { row } = placed
@@ -957,11 +1030,12 @@ export const register: Register = (on, options) => {
       )
     }
 
-    const urgentRow = (placed: Placed) => {
+    // `hasProject`: the row names its project itself; false where its group stated it once already.
+    const urgentRow = (placed: Placed, hasProject: boolean) => {
       const { row, indent } = placed
       const room = cols - indent
       const go = canJump(row)
-      const line = urgentLine(row, s, tagsOf(row), room)
+      const line = urgentLine(row, s, tagsOf(row), room, hasProject)
       return (
         <Box key={`card-${row.sessionId}`} flexDirection="column" paddingLeft={leftOf(indent)}>
           <Box flexDirection="row" alignItems="center">
@@ -971,10 +1045,12 @@ export const register: Register = (on, options) => {
             {go ? <Button key={`go-${row.sessionId}`} label={s.go} onPress={jump(row)} /> : null}
           </Box>
           <Box flexDirection="column" paddingLeft={restOf(indent)}>
-            <Box flexDirection="row">
-              <Text color={colorOf(view, row.project)}>{line.project}</Text>
-              <Text dimColor>{line.tags}</Text>
-            </Box>
+            {line.project + line.tags !== '' ? (
+              <Box flexDirection="row">
+                <Text color={colorOf(view, row.project)}>{line.project}</Text>
+                <Text dimColor>{line.tags}</Text>
+              </Box>
+            ) : null}
             <Text color="error">{line.reason}</Text>
             {hover(placed, room)}
           </Box>
@@ -982,13 +1058,13 @@ export const register: Register = (on, options) => {
       )
     }
 
-    const workingRow = (placed: Placed) => {
+    const workingRow = (placed: Placed, hasProject: boolean) => {
       const { row, indent } = placed
       const room = cols - indent
       const meta = metaText(row, s)
       const tone = row.state === 'stuck' ? 'warning' : undefined
-      const line = workingLine(row, s, tagsOf(row), room, Svg !== null)
-      const action = actionText(row, s)
+      const line = workingLine(row, s, tagsOf(row), room, Svg !== null, hasProject)
+      const action = actionLine(row, s, room, isDesktop)
       return (
         <Box key={`card-${row.sessionId}`} flexDirection="column" paddingLeft={leftOf(indent)}>
           <Box flexDirection="row" alignItems="center">
@@ -1007,7 +1083,7 @@ export const register: Register = (on, options) => {
               {bar(row)}
               <Text dimColor>{line.detail}</Text>
             </Box>
-            {action !== null ? <Text dimColor>{fit(action, room)}</Text> : null}
+            {action === null ? null : action.isOnHover ? actionOnHover(action.text) : <Text dimColor>{action.text}</Text>}
             {hover(placed, room)}
             {agentsOnHover(row, room)}
           </Box>
@@ -1015,26 +1091,36 @@ export const register: Register = (on, options) => {
       )
     }
 
-    // As a working row, quieter: the title and when it finished, then the
-    // project and the question it left, if any. One nobody has looked at yet
-    // keeps its title at full strength.
-    const doneRow = (placed: Placed) => {
+    // One line: the title, the project where the row states it, and when it
+    // finished. The branch, the question its turn left and its summary show
+    // while the pointer is on it; where there is no pointer, a question
+    // keeps a second line. One nobody has looked at yet opens with a dot and
+    // keeps its title undimmed.
+    const doneRow = (placed: Placed, hasProject: boolean) => {
       const { row, indent } = placed
       const room = cols - indent
       const meta = metaText(row, s)
-      // The question its turn left, where a row without one has nothing.
-      const line = doneLine(row, tagsOf(row), room)
+      const dot = row.isUnread ? UNREAD_DOT_CELLS : 0
+      const line = titleParts(row.title, hasProject ? row.project : null, room - textWidth(meta) - 2 - goCells(row) - dot)
+      const asked = !isDesktop && row.ask !== null ? doneLine(row, tagsOf(row), room, false) : null
       return (
         <Box key={`done-${row.sessionId}`} flexDirection="column" paddingLeft={leftOf(indent)}>
           <Box flexDirection="row" alignItems="center">
             {guide(indent)}
-            {title(row, room - textWidth(meta) - 2 - goCells(row), !row.isUnread)}
+            {row.isUnread ? (
+              <Box width={UNREAD_DOT_CELLS} flexShrink={0}>
+                <Text color="suggestion">{UNREAD_DOT}</Text>
+              </Box>
+            ) : null}
+            {title(row, textWidth(line.title), row.isUnread ? 'plain' : 'dim')}
+            {line.project !== '' ? <Text dimColor>{line.sep}</Text> : null}
+            {line.project !== '' ? <Text color={colorOf(view, row.project)}>{line.project}</Text> : null}
             <Box flexGrow={1} />
             {goOnHover(row)}
             <Text dimColor>{meta}</Text>
           </Box>
           <Box flexDirection="column" paddingLeft={restOf(indent)}>
-            <Text dimColor>{line.place + line.ask}</Text>
+            {asked !== null ? <Text dimColor>{asked.place + asked.ask}</Text> : null}
             {hover(placed, room)}
           </Box>
         </Box>
@@ -1042,15 +1128,18 @@ export const register: Register = (on, options) => {
     }
 
     // The line that stands for a parent with no row in the section: its
-    // title, quiet, and on desktop Go while the pointer is on it. The pane's
-    // own session needs no Go.
-    const header = (group: Group, id: string) => {
+    // title, quiet, then the project its rows share, stated here once for
+    // them all, and on desktop Go while the pointer is on it. The pane's own
+    // session needs no Go. `keepsTitle`: the project gives way before the title.
+    const header = (group: Group, id: string, keepsTitle: boolean) => {
       const head = group.header
       if (head === null) return null
       const go = isDesktop && !head.isSelf
+      const parts = headerParts(head, group.project, s, cols, go ? BUTTON_CELLS : 0, keepsTitle)
       return (
         <Box key={`head-${id}`} flexDirection="row" alignItems="center">
-          <Text dimColor>{headerLine(head, s, cols, go ? BUTTON_CELLS : 0)}</Text>
+          <Text dimColor>{parts.title + parts.mark + parts.sep}</Text>
+          {parts.project !== '' ? <Text color={colorOf(view, group.project ?? '')}>{parts.project}</Text> : null}
           <Box flexGrow={1} />
           {go ? (
             <Box display="none" hover={{ display: 'flex' }}>
@@ -1066,15 +1155,19 @@ export const register: Register = (on, options) => {
       )
     }
 
-    // A section's rows: a session and those under it close together as one
-    // group, the section's own gap between the groups.
-    const groups = (rows: readonly BoardRow[], draw: (placed: Placed) => RenderElement) =>
-      groupsOf(rows).map(group => {
+    // A section's groups: a session and those under it close together, the
+    // section's own gap between the groups. A group states its project once.
+    const groups = (
+      list: readonly Group[],
+      draw: (placed: Placed, hasProject: boolean) => RenderElement,
+      keepsTitle = false,
+    ) =>
+      list.map(group => {
         const id = group.rows[0]?.row.sessionId ?? ''
         return (
           <Box key={`group-${id}`} flexDirection="column">
-            {header(group, id)}
-            {group.rows.map(draw)}
+            {header(group, id, keepsTitle)}
+            {group.rows.map(placed => draw(placed, statesProject(group, placed)))}
           </Box>
         )
       })
@@ -1088,33 +1181,34 @@ export const register: Register = (on, options) => {
     return (
       <Box flexDirection="column" gap={1}>
         {(view as Partial<Board>).hasSessionList === false ? <Text color="warning">{s.fallback}</Text> : null}
-        {view.rows.length === 0 ? <Text dimColor>{s.empty}</Text> : null}
+        {others.length === 0 ? <Text dimColor>{s.empty}</Text> : null}
         {urgent.length > 0 ? (
           <Box key="urgent" flexDirection="column" gap={1}>
-            <Text color="error">{s.needsYou}</Text>
-            {groups(urgent, urgentRow)}
+            <Text color="error">{countHeading(s.needsYou, urgent.length)}</Text>
+            {groups(groupsOf(urgent), urgentRow)}
           </Box>
         ) : null}
         {working.length > 0 ? (
           <Box key="working" flexDirection="column" gap={1}>
-            <Text dimColor>{s.inProgress}</Text>
-            {groups(working, workingRow)}
+            <Text color="warning">{countHeading(s.inProgress, working.length)}</Text>
+            {groups(groupsOf(working), workingRow)}
           </Box>
         ) : null}
         {done.length > 0 ? (
           <Box key="done" flexDirection="column" gap={1}>
+            {/* Folded, the unread rows that finished lately; opened, every finished row, as one list. */}
             <Box flexDirection="row">
               <Button
                 key="done-toggle"
                 plain
                 dimColor
-                label={`${s.finished(done.length)}${unread > 0 ? ` · ${s.unreadCount(unread)}` : ''} ${isDoneOpen ? '▾' : '▸'}`}
+                label={heading.text}
                 onPress={() => quietly(update($, doneOpen, v => !v))}
               />
               <Box flexGrow={1} />
               <Button key="dismiss" plain dimColor label={s.clearDone} onPress={() => quietly(dismiss?.())} />
             </Box>
-            {isDoneOpen ? groups(done, doneRow) : null}
+            {groups(latestFirst(groupsOf(isDoneOpen ? done : fresh)), doneRow, true)}
           </Box>
         ) : null}
         {Select !== null ? (
