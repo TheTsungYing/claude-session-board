@@ -7,6 +7,11 @@ const HOME = 'C:/Users/me'
 const SESSIONS = `${HOME}/.claude/sessions`
 const BOARD = `${HOME}/.claude/session-board`
 
+/** Long enough for the app to be asked again: its 30 s, the session's wait on top, and one poll. */
+const ASK = 45 * SECOND
+/** The list of the app's sessions that every session shares. */
+const SHARED = `${BOARD}/_app.json`
+
 /** `/board` typed at the prompt with `args`. */
 const board = (args: string) => ({
   command: 'board',
@@ -47,7 +52,30 @@ const BAND = {
   },
 }
 
-/** Beneath the plugin: a clock, a store, a file system in memory and the screen. */
+/** One row of the desktop app's session list, as `list_sessions` answers it. */
+const listed = (id: string, fields: Record<string, unknown> = {}) => ({
+  sessionId: `local_${id}`,
+  title: id,
+  cwd: 'D:\\Code\\erp',
+  isArchived: false,
+  isRunning: false,
+  state: 'idle',
+  live: true,
+  pid: 4000,
+  lastActivityAt: new Date(T0).toISOString(),
+  group: null,
+  link: `claude://claude.ai/epitaxy/local_${id}`,
+  remoteControlActive: false,
+  ...fields,
+})
+
+/** What the app answers about the asking session: no `pid`, no `live`. */
+const SELF = { sessionId: 'local_self', title: 'Here', cwd: 'D:\\Code\\erp', isArchived: false, isRunning: true, state: 'idle' }
+
+/**
+ * Beneath the plugin: a clock, a store, a file system in memory, the screen
+ * and the desktop app's session list, which no test has until it sets one.
+ */
 const world = (on: On, store: Record<string, unknown> = {}) => {
   const clock = mock.clock(on, { now: T0 })
   mock.store(on, store)
@@ -60,6 +88,21 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
   const renamed: string[] = []
   // Set to stand for another process holding the target: renames reject with EBUSY.
   const disk = { isBusy: false }
+  // The desktop app's sessions: `list` null is no such server (the call
+  // throws), a string is answered as it is, rows are answered as JSON.
+  const app: { list: unknown[] | string | null; self: Record<string, unknown> | null; calls: string[] } = {
+    list: null,
+    self: null,
+    calls: [],
+  }
+  on('mcp.call', async ($, e) => {
+    app.calls.push(`${e.server}/${e.tool}`)
+    if (app.list === null) return { deny: `No MCP server named ${e.server}` }
+    const text = (value: string, isError = false) => ({ value: { isError, content: [{ type: 'text' as const, text: value }] } })
+    if (e.tool === 'list_sessions') return text(typeof app.list === 'string' ? app.list : JSON.stringify(app.list))
+    if (e.tool === 'get_session' && app.self !== null) return text(JSON.stringify(app.self))
+    return text(`Unknown session`, true)
+  })
 
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
   on('session.id', async () => ({ value: 'self' }))
@@ -133,7 +176,7 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
       mtimeMs: T0 + files.size,
     })
 
-  return { clock, files, status, toasts, opened, ran, renamed, disk, session }
+  return { clock, files, status, toasts, opened, ran, renamed, disk, session, app }
 }
 
 test('the board lists other sessions and tells when one waits', async ($, on) => {
@@ -337,4 +380,295 @@ test('the settings section switches the language', async ($, on) => {
   await pane.select({ key: 'set-language', value: 'zh-TW' })
   expect(await pane.find({ text: '目前沒有執行中或剛完成的 session。' })).not.toBe(undefined)
   await pane.unmount()
+})
+
+test("the desktop app's session list is the board's source", async ($, on) => {
+  const { clock, status, toasts, ran, app, files } = world(on)
+  // No sessions files at all: the app's list is enough.
+  app.self = SELF
+  app.list = [listed('other', { title: 'Invoice export', state: 'working' }), listed('closed', { state: 'working', live: false })]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(app.calls).toContain('ccd_session_mgmt/list_sessions')
+  expect(app.calls).toContain('ccd_session_mgmt/get_session')
+  expect(status.at(-1)).toBe('🟡1')
+  // The app says which of its sessions are live: no process list is asked for.
+  expect(ran.some(argv => argv[0] === 'tasklist')).toBe(false)
+  // This session learned its id in the app and wrote it to its record, for the others to join on.
+  expect((JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as { appId?: string }).appId).toBe('local_self')
+
+  // The list is kept between asks: the board is read every 4 s, the app every 30 s or so.
+  const asked = app.calls.length
+  app.list = [listed('other', { title: 'Invoice export', state: 'failed' })]
+  await clock.advance(10 * SECOND)
+  expect(app.calls.length).toBe(asked)
+  expect(status.at(-1)).toBe('🟡1')
+  await clock.advance(ASK)
+  expect(status.at(-1)).toBe('❌1')
+  expect(toasts).toEqual(['“Invoice export” stopped on an error'])
+  // This session is asked about once; its row is kept from then on.
+  expect(app.calls.filter(call => call.endsWith('/get_session')).length).toBe(1)
+  // Once per change.
+  await clock.advance(ASK)
+  expect(toasts.length).toBe(1)
+
+  let ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: 'stopped on an error' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'go-other' })).toBe(undefined)
+  expect(await ui.find({ key: 'go-local_other' })).not.toBe(undefined)
+  await ui.unmount()
+
+  app.list = [listed('other', { title: 'Invoice export', state: 'unread' })]
+  await clock.advance(ASK)
+  expect(status.at(-1)).toBe('🟢1')
+  expect(toasts.at(-1)).toBe('“Invoice export” finished')
+  ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: /^Finished 1 · 1 unread/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a session with the mod joins its app row by the id in its record', async ($, on) => {
+  const { clock, app, files } = world(on)
+  app.self = SELF
+  app.list = [listed('other', { title: 'Invoice export', state: 'working' })]
+  // The other session's record, keyed by Claude Code's id; no sessions file maps the two.
+  files.set(`${BOARD}/cc-other.json`, {
+    text: JSON.stringify({
+      v: 1,
+      sessionId: 'cc-other',
+      appId: 'local_other',
+      cwd: 'D:/Code/erp',
+      project: 'erp',
+      branch: null,
+      startedAt: T0,
+      heartbeatAt: T0,
+      endedAt: null,
+      waiting: null,
+      turn: {
+        id: 't1',
+        text: 'Add the invoice export',
+        startedAt: T0,
+        endedAt: null,
+        isAborted: false,
+        lastActivityAt: T0,
+        toolCount: 1,
+        phase: 'implement',
+        recent: [{ at: T0, label: 'Edit core.ts' }],
+        agents: [],
+        added: 3,
+        removed: 1,
+      },
+    }),
+    mtimeMs: T0,
+  })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(PANE)
+  // One row, with what only the record knows.
+  expect(await ui.find({ key: 'card-cc-other' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'card-local_other' })).toBe(undefined)
+  expect(await ui.find({ key: 'bar-cc-other' })).not.toBe(undefined)
+  expect(await ui.find({ text: /^Edit core\.ts/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a record without the app id joins through its sessions file', async ($, on) => {
+  const { clock, status, app, session, toasts } = world(on)
+  app.self = SELF
+  app.list = [listed('x', { title: 'Offer form', state: 'needs_input' })]
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0, hostSessionId: 'local_self' })
+  session(2, { sessionId: 'other', name: 'Offer form', status: 'waiting', waitingFor: 'input needed', statusUpdatedAt: T0, hostSessionId: 'local_x' })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  // Listed once, under Claude Code's id, not once per source.
+  expect(status.at(-1)).toBe('🔴1')
+  expect(toasts).toEqual([])
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ key: 'go-other' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'go-local_x' })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('the sessions files take over when the app cannot be asked', async ($, on) => {
+  const { clock, status, app, session, ran } = world(on)
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  session(2, { sessionId: 'other', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0, hostSessionId: 'local_x' })
+  // No such server: the call throws.
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(app.calls.length > 0).toBe(true)
+  expect(status.at(-1)).toBe('🟡1')
+  expect(ran.some(argv => argv[0] === 'tasklist')).toBe(true)
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: /could not be read/ })).toBe(undefined)
+  await ui.unmount()
+
+  // A failed ask is repeated on the next polls; where no desktop app hosts
+  // the session, it is soon asked only now and then.
+  await clock.advance(10 * SECOND)
+  const asked = app.calls.length
+  expect(asked).toBe(6)
+  await clock.advance(20 * SECOND)
+  expect(app.calls.length).toBe(asked)
+  await clock.advance(10 * SECOND)
+  expect(app.calls.length > asked).toBe(true)
+})
+
+test('the sessions files take over when the app answers garbage', async ($, on) => {
+  const { clock, status, toasts, app, session } = world(on)
+  app.self = SELF
+  app.list = 'Sessions are unavailable right now.'
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  session(2, { sessionId: 'other', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0, hostSessionId: 'local_x' })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(status.at(-1)).toBe('🟡1')
+  // Falling back says nothing.
+  expect(toasts).toEqual([])
+
+  // The app answers again: its word is back, and the row is still one row.
+  app.list = [listed('x', { title: 'Invoice export', state: 'needs_input' })]
+  await clock.advance(ASK)
+  expect(status.at(-1)).toBe('🔴1')
+  expect(toasts).toEqual(['“Invoice export” waiting for your input'])
+})
+
+test('with neither the app nor the sessions files, the pane says so', async ($, on) => {
+  const { clock, files } = world(on)
+  // A sessions file in a format this version cannot read.
+  files.set(`${SESSIONS}/1.json`, { text: '{"format":2}', mtimeMs: T0 })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: /could not be read/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test('a terminal session only the sessions files know stays on the board', async ($, on) => {
+  const { clock, status, app, session, ran } = world(on)
+  app.self = SELF
+  app.list = [listed('x', { title: 'Invoice export', state: 'working' })]
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0, hostSessionId: 'local_self' })
+  session(2, { sessionId: 'other', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0, hostSessionId: 'local_x' })
+  session(3, { sessionId: 'term', name: 'In a terminal', status: 'busy', statusUpdatedAt: T0, entrypoint: 'cli' })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  // Two sessions, neither twice; only the unlisted one has its process checked.
+  expect(status.at(-1)).toBe('🟡2')
+  expect(ran.some(argv => argv[0] === 'tasklist')).toBe(true)
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ text: /· terminal/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+test("Go opens the app's own link", async ($, on) => {
+  const { clock, app, ran } = world(on)
+  app.self = SELF
+  app.list = [listed('other', { title: 'Offer form', state: 'needs_input', link: 'claude://claude.ai/epitaxy/local_other?from=list' })]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(BAND)
+  await ui.press({ key: 'band-go-local_other' })
+  expect(ran.at(-1)).toEqual(['explorer.exe', 'claude://claude.ai/epitaxy/local_other?from=list'])
+  await ui.unmount()
+})
+
+/** A session as the shared list holds it. */
+const shared = (id: string, fields: Record<string, unknown> = {}) => ({
+  sessionId: `local_${id}`,
+  title: id,
+  cwd: 'D:\\Code\\erp',
+  pid: 4000,
+  live: true,
+  isArchived: false,
+  state: 'working',
+  lastActivityAt: T0,
+  link: `claude://claude.ai/epitaxy/local_${id}`,
+  name: null,
+  parentId: null,
+  ...fields,
+})
+
+test('a list another session asked for a moment ago is used without asking again', async ($, on) => {
+  const { clock, status, app, files } = world(on)
+  // Written by the session that asked, its own row added: the app's list left it out.
+  const text = JSON.stringify({ v: 1, at: T0 - 5 * SECOND, sessions: [shared('other', { title: 'Invoice export' }), shared('asker', { title: 'Asker' })] })
+  files.set(SHARED, { text, mtimeMs: T0 })
+  // Asking would say otherwise.
+  app.self = SELF
+  app.list = []
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(app.calls.includes('ccd_session_mgmt/list_sessions')).toBe(false)
+  // Each session still asks about itself.
+  expect(app.calls).toEqual(['ccd_session_mgmt/get_session'])
+  // The other session and the one that asked both show.
+  expect(status.at(-1)).toBe('🟡2')
+  expect(files.get(SHARED)?.text).toBe(text)
+
+  // Once it is due the list is asked for, and written for the others.
+  app.list = [listed('other', { title: 'Invoice export', state: 'working' })]
+  await clock.advance(ASK)
+  expect(app.calls.filter(call => call.endsWith('/list_sessions')).length).toBe(1)
+  expect(status.at(-1)).toBe('🟡1')
+  const written = JSON.parse(files.get(SHARED)?.text ?? '{}') as { v: number; at: number; sessions: { sessionId: string }[] }
+  expect(written.v).toBe(1)
+  expect(written.at > T0).toBe(true)
+  // This session, which the app left out of its answer, is in the copy it shares.
+  expect(written.sessions.map(one => one.sessionId)).toEqual(['local_other', 'local_self'])
+})
+
+test("a terminal session reads the desktop sessions' list though it cannot ask", async ($, on) => {
+  const { clock, status, app, files } = world(on)
+  files.set(SHARED, { text: JSON.stringify({ v: 1, at: T0, sessions: [shared('other'), shared('asker')] }), mtimeMs: T0 })
+  // No such server here: every call throws.
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'terminal', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(status.at(-1)).toBe('🟡2')
+  expect(app.calls.includes('ccd_session_mgmt/list_sessions')).toBe(false)
+})
+
+for (const [what, text] of [
+  ['stale', JSON.stringify({ v: 1, at: T0 - 60 * SECOND, sessions: [shared('gone')] })],
+  ['garbage', '{"v":1,"at":'],
+  ['of another version', JSON.stringify({ v: 2, at: T0, sessions: [shared('gone')] })],
+] as const) {
+  test(`a shared list that is ${what} leads to one ask and a rewrite`, async ($, on) => {
+    const { clock, status, app, files } = world(on)
+    files.set(SHARED, { text, mtimeMs: T0 })
+    app.self = SELF
+    app.list = [listed('other', { title: 'Invoice export', state: 'working' })]
+    await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+    await clock.advance(10 * SECOND)
+
+    expect(app.calls.filter(call => call.endsWith('/list_sessions')).length).toBe(1)
+    expect(status.at(-1)).toBe('🟡1')
+    const written = JSON.parse(files.get(SHARED)?.text ?? '{}') as { v: number; at: number; sessions: { sessionId: string }[] }
+    expect([written.v, written.at >= T0]).toEqual([1, true])
+    expect(written.sessions.map(one => one.sessionId)).toEqual(['local_other', 'local_self'])
+  })
+}
+
+test('the sessions files take over when the shared list is stale and the app cannot be asked', async ($, on) => {
+  const { clock, status, session, files } = world(on)
+  const text = JSON.stringify({ v: 1, at: T0 - 60 * SECOND, sessions: [shared('gone')] })
+  files.set(SHARED, { text, mtimeMs: T0 })
+  session(1, { sessionId: 'self', name: 'Here', status: 'idle', statusUpdatedAt: T0 })
+  session(2, { sessionId: 'other', name: 'Invoice export', status: 'busy', statusUpdatedAt: T0, hostSessionId: 'local_x' })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(status.at(-1)).toBe('🟡1')
+  // Nothing learned, nothing written.
+  expect(files.get(SHARED)?.text).toBe(text)
 })

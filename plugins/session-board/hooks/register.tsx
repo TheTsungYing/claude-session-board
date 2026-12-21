@@ -1,9 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { Register, RenderElement } from 'claude-code'
 
-import type { Board, BoardRow, ModRecord, SessionEntry, Settings, TurnRecord } from '../types'
+import type { AppSession, Board, BoardRow, ModRecord, SessionEntry, Settings, TurnRecord } from '../types'
 import type { Strings } from './i18n'
 import {
+  APP_FAILURES,
+  APP_FILE,
+  APP_LIMIT,
+  APP_POLL_MS,
+  APP_SERVER,
   BAND_DETAILS,
   BAND_MODES,
   DISMISSED_FILE,
@@ -14,8 +19,11 @@ import {
   PHASE_BAR_WIDTH,
   PID_CHECK_MS,
   POLL_MS,
+  SELF_POLL_MS,
   LANGUAGES,
   actionText,
+  appSessionsOf,
+  appText,
   bandOf,
   bandRows,
   buildBoard,
@@ -26,11 +34,15 @@ import {
   fit,
   fitParts,
   hoverText,
+  isSharedFresh,
+  jitterOf,
   joinPath,
   lineDelta,
   metaText,
   newRecord,
   PROJECT_COLORS,
+  parseAppSession,
+  parseAppSessions,
   parseBoardArgs,
   parseColorIndex,
   parseDismissed,
@@ -38,6 +50,7 @@ import {
   parsePids,
   parseSessionEntry,
   parseSettings,
+  parseSharedApp,
   phaseBar,
   phaseBarSvg,
   progressOf,
@@ -46,6 +59,7 @@ import {
   readConfig,
   restText,
   sectionsOf,
+  sharedAppText,
   sharedProjects,
   startTurn,
   staleFiles,
@@ -55,6 +69,8 @@ import {
   tempPathOf,
   textWidth,
   transitions,
+  unlistedEntries,
+  unreadCount,
   urgentText,
   waitingText,
   withAgentCall,
@@ -66,7 +82,7 @@ import {
 } from './core'
 import { LANGUAGE_NAMES, STRINGS } from './i18n'
 
-const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), colors: {}, hasSessionsFile: true }
+const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), colors: {}, hasSessionList: true }
 
 const board = atom({ plugin: 'session-board', key: 'board' } as const, EMPTY_BOARD)
 const doneOpen = atom({ plugin: 'session-board', key: 'doneOpen' } as const, false)
@@ -91,7 +107,15 @@ const STORE_COLORS = 'projectColors'
 const BUTTON_CELLS = 8
 
 /** A row the band and the board can switch to: another desktop session. */
-const canJump = (row: BoardRow): boolean => !row.isSelf && !row.isTerminal && row.hostSessionId !== null
+const canJump = (row: BoardRow): boolean =>
+  !row.isSelf && !row.isTerminal && (row.link !== null || row.hostSessionId !== null)
+
+/** A row that needs you now: it waits, failed or is stuck. */
+const isUrgentRow = (row: BoardRow): boolean => row.state === 'waiting' || row.state === 'failed' || row.state === 'stuck'
+
+/** The color a row's reason takes. */
+const toneOf = (row: BoardRow): 'error' | 'warning' | undefined =>
+  row.state === 'waiting' || row.state === 'failed' ? 'error' : row.state === 'stuck' ? 'warning' : undefined
 
 /** The phase a row is in, or plain running before its first classified call. */
 const phaseName = (row: BoardRow, s: Strings): string => (row.phase === null ? s.running : s.steps[row.phase])
@@ -211,7 +235,7 @@ export const register: Register = (on, options) => {
     syncId = async () => {
       const id = await $.session.id()
       if (record !== null && record.sessionId !== id) {
-        record = { ...newRecord(id, cwd, project, await $.clock.now()), branch: record.branch }
+        record = { ...newRecord(id, cwd, project, await $.clock.now()), branch: record.branch, appId: record.appId }
         quietly(flush?.())
       }
     }
@@ -285,6 +309,48 @@ export const register: Register = (on, options) => {
     let isPolling = false
     let selfEntry: SessionEntry | null = null
 
+    // The desktop app's own session list, the board's first source; null
+    // while the app cannot say. One answer serves every session: whoever
+    // finds the shared file due asks the app and writes it, the rest read it.
+    let app: AppSession[] | null = null
+    let appAt = 0
+    let appDueAt = 0
+    let appFailures = 0
+    let selfAppId: string | null = record.appId ?? null
+    // The app's answer about this session, asked again only now and then.
+    let selfApp: AppSession | null = null
+    let selfDueAt = 0
+    const appPath = joinPath(dir, APP_FILE)
+    const ask = async (tool: string, args: Record<string, unknown>): Promise<string | null> => {
+      try {
+        return appText(await $.mcp.call(APP_SERVER, tool, args))
+      } catch {
+        return null
+      }
+    }
+    // The app's list leaves out the session that asks, so each session asks
+    // about itself apart, and seldom: between asks the kept answer stands in
+    // without its state, which the session's own record and sessions file give.
+    const askSelf = async (at: number): Promise<AppSession | null> => {
+      const isDue = selfApp === null || at >= selfDueAt
+      const fresh = isDue ? parseAppSession(await ask('get_session', { session_id: 'self' })) : null
+      if (fresh !== null) {
+        selfApp = fresh
+        selfAppId = fresh.sessionId
+        selfDueAt = at + SELF_POLL_MS
+        return fresh
+      }
+      const kept = selfApp
+      return kept === null ? null : { ...kept, state: null }
+    }
+    const readShared = async () => {
+      try {
+        return (await $.fs.exists(appPath)) ? parseSharedApp(await $.fs.read(appPath)) : null
+      } catch {
+        return null
+      }
+    }
+
     poll = async () => {
       if (isPolling) return
       isPolling = true
@@ -292,6 +358,36 @@ export const register: Register = (on, options) => {
         const at = await $.clock.now()
         // Another session's settings reach this one here.
         await loadSettings()
+
+        if (at >= appDueAt) {
+          const jitter = jitterOf(record?.sessionId ?? '')
+          const self = await askSelf(at)
+          const shared = await readShared()
+          if (isSharedFresh(shared, at)) {
+            // Another session asked not long ago: its answer, with this session added, is the list.
+            app = appSessionsOf(shared.sessions, self)
+            appAt = shared.at
+            appFailures = 0
+            appDueAt = shared.at + APP_POLL_MS + jitter
+          } else {
+            app = appSessionsOf(parseAppSessions(await ask('list_sessions', { limit: APP_LIMIT })), self)
+            appAt = await $.clock.now()
+            if (app !== null) {
+              try {
+                await writeFile(appPath, sharedAppText({ at: appAt, sessions: app }))
+              } catch {
+                // The others ask for themselves until a write lands.
+              }
+            }
+            // A failed ask is repeated on the next poll, a few times; where no
+            // desktop app hosts the session every ask fails, and it is asked rarely.
+            appFailures = app === null ? appFailures + 1 : 0
+            appDueAt = at + (app === null && appFailures < APP_FAILURES ? POLL_MS : APP_POLL_MS + jitter)
+          }
+          // The id the app knows this session by joins its record to the app's list.
+          const known = selfAppId
+          if (known !== null && record !== null && record.appId !== known) change(r => ({ ...r, appId: known }))
+        }
 
         let sessions: SessionEntry[] | null
         try {
@@ -316,12 +412,18 @@ export const register: Register = (on, options) => {
         if (own !== null) records = [...records.filter(r => r.sessionId !== own.sessionId), own]
         selfEntry = sessions?.find(s => s.sessionId === own?.sessionId) ?? null
 
-        if (sessions !== null && at - aliveAt >= PID_CHECK_MS) {
+        // The app says itself which of its sessions are live: only sessions
+        // it does not list need the processes checked.
+        const needsPids = sessions !== null && (app === null || unlistedEntries(sessions, app).length > 0)
+        if (needsPids && at - aliveAt >= PID_CHECK_MS) {
           aliveAt = at
           alive = await livePids()
         }
 
         const rows = buildBoard({
+          app,
+          appAt,
+          selfAppId,
           sessions,
           records,
           alive,
@@ -334,6 +436,7 @@ export const register: Register = (on, options) => {
         // Only the session on screen shows its toasts, so every session sends them.
         for (const t of transitions(before, rows)) {
           if (t.kind === 'waiting') $.ui.toast(strings.toastWaiting(t.row.title, waitingText(t.row, strings)))
+          else if (t.kind === 'failed') $.ui.toast(strings.toastFailed(t.row.title))
           else if (settings.toastOnDone) $.ui.toast(strings.toastDone(t.row.title))
         }
         before = statesOf(rows)
@@ -347,7 +450,12 @@ export const register: Register = (on, options) => {
           await $.store.set(STORE_COLORS, assigned)
         }
 
-        const view: Board = { rows, settings, colors: colorsOf(colorIndex, projects), hasSessionsFile: sessions !== null }
+        const view: Board = {
+          rows,
+          settings,
+          colors: colorsOf(colorIndex, projects),
+          hasSessionList: app !== null || sessions !== null,
+        }
         const json = JSON.stringify(view)
         if (json !== shownBoard) {
           shownBoard = json
@@ -370,7 +478,8 @@ export const register: Register = (on, options) => {
     }
 
     jumpTo = async row => {
-      const url = `claude://claude.ai/epitaxy/${row.hostSessionId}`
+      // The app's own link where it gave one; else the same link built from the id.
+      const url = row.link ?? `claude://claude.ai/epitaxy/${row.hostSessionId}`
       try {
         await $.process.run(isWindows ? ['explorer.exe', url] : ['open', url], { timeoutMs: 10_000 })
       } catch {
@@ -415,7 +524,7 @@ export const register: Register = (on, options) => {
       // Only when the settings ask for it: the band and /board open it otherwise.
       // Set by the poll above; TypeScript cannot see a closure assign it.
       const entry = selfEntry as SessionEntry | null
-      const isDesktop = e.surface === 'desktop' || entry?.entrypoint === 'claude-desktop'
+      const isDesktop = e.surface === 'desktop' || entry?.entrypoint === 'claude-desktop' || app !== null
       const isShown = (await $.ui.panes()).some(p => p.id === PANE)
       if (isDesktop && !isShown && settings.autoOpen) {
         await $.ui.open({ id: PANE, title: strings.paneTitle })
@@ -591,7 +700,7 @@ export const register: Register = (on, options) => {
       if (steps === null) return null
       return (
         <Box key={`bar-${row.sessionId}`} flexDirection="row">
-          <Text color={row.state === 'stuck' ? 'warning' : row.state === 'waiting' ? 'error' : undefined}>{steps.filled}</Text>
+          <Text color={toneOf(row)}>{steps.filled}</Text>
           <Text dimColor>{steps.empty}</Text>
         </Box>
       )
@@ -609,7 +718,7 @@ export const register: Register = (on, options) => {
 
     // One session in one line: title, project, then why it needs you or how far it got.
     const line = (row: BoardRow, room: number) => {
-      const isUrgent = row.state === 'waiting' || row.state === 'stuck'
+      const isUrgent = isUrgentRow(row)
       const go = isUrgent && canJump(row)
       const progress = isUrgent ? null : progressOf(row, s, Svg !== null)
       const tail = isUrgent ? urgentText(row, s) : (progress?.text ?? '')
@@ -625,7 +734,7 @@ export const register: Register = (on, options) => {
           <Text color={colorOf(view, row.project)}>{project}</Text>
           <Text>{sep2}</Text>
           {progress !== null ? bar(row) : null}
-          <Text color={row.state === 'waiting' ? 'error' : row.state === 'stuck' ? 'warning' : undefined} dimColor={!isUrgent}>
+          <Text color={toneOf(row)} dimColor={!isUrgent}>
             {rest}
           </Text>
           {go ? <Text> </Text> : null}
@@ -688,6 +797,7 @@ export const register: Register = (on, options) => {
     const { urgent, working, done: finished } = sectionsOf(view.rows)
     // This session finished is the one on screen: listing it says nothing.
     const done = finished.filter(r => !r.isSelf)
+    const unread = unreadCount(done)
     const shared = sharedProjects(view.rows)
     const isDoneOpen = await read($, doneOpen)
     const isSettingsOpen = await read($, settingsOpen)
@@ -705,7 +815,7 @@ export const register: Register = (on, options) => {
       if (steps === null) return null
       return (
         <Box key={`bar-${row.sessionId}`} flexDirection="row">
-          <Text color={row.state === 'stuck' ? 'warning' : row.state === 'waiting' ? 'error' : undefined}>{steps.filled}</Text>
+          <Text color={toneOf(row)}>{steps.filled}</Text>
           <Text dimColor>{steps.empty}</Text>
         </Box>
       )
@@ -733,7 +843,12 @@ export const register: Register = (on, options) => {
     const goCells = (row: BoardRow) => (isDesktop && canJump(row) ? BUTTON_CELLS : 0)
     // Branch when the project shows more than once, and where the row is.
     const tagsOf = (row: BoardRow) =>
-      [shared.has(row.project) ? row.branch : null, row.isSelf ? s.here : null, row.isTerminal ? s.terminal : null]
+      [
+        shared.has(row.project) ? row.branch : null,
+        row.isSelf ? s.here : null,
+        row.isTerminal ? s.terminal : null,
+        row.isUnread ? s.unread : null,
+      ]
         .filter((t): t is string => t !== null)
         .map(t => ` · ${t}`)
         .join('')
@@ -811,13 +926,14 @@ export const register: Register = (on, options) => {
       )
     }
 
-    // As a working row, quieter: the title and when it finished, then the project.
+    // As a working row, quieter: the title and when it finished, then the
+    // project. One nobody has looked at yet keeps its title at full strength.
     const doneRow = (row: BoardRow) => {
       const meta = metaText(row, s)
       return (
         <Box key={`done-${row.sessionId}`} flexDirection="column">
           <Box flexDirection="row" alignItems="center">
-            {title(row, cols - textWidth(meta) - 2 - goCells(row), true)}
+            {title(row, cols - textWidth(meta) - 2 - goCells(row), !row.isUnread)}
             <Box flexGrow={1} />
             {goOnHover(row)}
             <Text dimColor>{meta}</Text>
@@ -836,7 +952,7 @@ export const register: Register = (on, options) => {
 
     return (
       <Box flexDirection="column" gap={1}>
-        {view.hasSessionsFile ? null : <Text color="warning">{s.fallback}</Text>}
+        {(view as Partial<Board>).hasSessionList === false ? <Text color="warning">{s.fallback}</Text> : null}
         {view.rows.length === 0 ? <Text dimColor>{s.empty}</Text> : null}
         {urgent.length > 0 ? (
           <Box key="urgent" flexDirection="column" gap={1}>
@@ -857,7 +973,7 @@ export const register: Register = (on, options) => {
                 key="done-toggle"
                 plain
                 dimColor
-                label={`${s.finished(done.length)} ${isDoneOpen ? '▾' : '▸'}`}
+                label={`${s.finished(done.length)}${unread > 0 ? ` · ${s.unreadCount(unread)}` : ''} ${isDoneOpen ? '▾' : '▸'}`}
                 onPress={() => quietly(update($, doneOpen, v => !v))}
               />
               <Box flexGrow={1} />

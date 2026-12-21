@@ -1,11 +1,15 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import type { ModRecord, SessionEntry, TurnRecord } from '../types'
+import type { AppSession, ModRecord, SessionEntry, TurnRecord } from '../types'
 import {
+  APP_JITTER_MS,
   MINUTE,
   SECOND,
   actionOf,
   actionText,
+  appSessionsOf,
+  appStateOf,
+  appText,
   assignColors,
   bandOf,
   bandRows,
@@ -15,15 +19,21 @@ import {
   countsText,
   endedTaskIds,
   hoverText,
+  isSharedFresh,
+  jitterOf,
   lineDelta,
   metaText,
   newRecord,
   newTurn,
+  nestRows,
+  parseAppSession,
+  parseAppSessions,
   parseBoardArgs,
   parseModRecord,
   parsePids,
   parseSessionEntry,
   parseSettings,
+  parseSharedApp,
   phaseBar,
   phaseBarSvg,
   phaseOf,
@@ -33,6 +43,7 @@ import {
   readConfig,
   restText,
   sectionsOf,
+  sharedAppText,
   sharedProjects,
   staleFiles,
   startTurn,
@@ -42,6 +53,8 @@ import {
   stuckChoices,
   tempPathOf,
   transitions,
+  unlistedEntries,
+  unreadCount,
   urgentText,
   withAgentCall,
   withAgentDone,
@@ -77,6 +90,9 @@ const record = (over: Partial<ModRecord> = {}): ModRecord => ({
 })
 
 const input = (over: Partial<BoardInput> = {}): BoardInput => ({
+  app: null,
+  appAt: T0,
+  selfAppId: null,
   sessions: [],
   records: [],
   alive: null,
@@ -578,5 +594,408 @@ describe('progress', () => {
     expect(done?.state).toBe('done')
     expect(done === undefined ? 'x' : phaseBar(done)).toBe(null)
     expect(done === undefined ? 'x' : actionText(done, STRINGS.en)).toBe(null)
+  })
+})
+
+describe('the app list', () => {
+  const app = (over: Partial<AppSession> = {}): AppSession => ({
+    sessionId: 'local_abc',
+    title: 'Invoice export',
+    cwd: 'D:\\Code\\erp',
+    pid: 100,
+    live: true,
+    isArchived: false,
+    state: 'working',
+    lastActivityAt: T0,
+    link: 'claude://claude.ai/epitaxy/local_abc',
+    name: null,
+    parentId: null,
+    ...over,
+  })
+  // What list_sessions answers, as measured on 2.1.353.
+  const LISTED = JSON.stringify([
+    {
+      sessionId: 'local_parent',
+      title: 'Dashboard panels',
+      label: '"Dashboard panels" (auto-generated title), folder D:\\Code\\kb, last active 2026-12-21 (local_parent)',
+      cwd: 'D:\\Code\\kb',
+      isArchived: false,
+      isRunning: false,
+      state: 'idle',
+      live: true,
+      pid: 60508,
+      lastActivityAt: '2026-12-21T01:33:42.577Z',
+      group: null,
+      link: 'claude://claude.ai/epitaxy/local_parent',
+      remoteControlActive: false,
+    },
+    {
+      sessionId: 'local_child',
+      title: 'Panels, stage A',
+      cwd: 'D:\\Code\\kb',
+      isArchived: false,
+      isRunning: false,
+      state: 'working',
+      nestedUnder: 'local_parent',
+      live: true,
+      pid: 12520,
+      lastActivityAt: '2026-12-21T01:33:39.335Z',
+      group: null,
+      link: 'claude://claude.ai/epitaxy/local_child',
+      remoteControlActive: false,
+      name: 'a-3',
+      startedBy: 'local_starter',
+    },
+  ])
+  const result = (text: string, isError = false) => ({ isError, content: [{ type: 'text', text }] })
+  const at = (now: number, over: Partial<BoardInput> = {}): BoardInput => input({ now, appAt: now, ...over })
+  /** A record joined to `app()` by the app id it carries, written at `now`. */
+  const joined = (now: number, over: Partial<ModRecord> = {}): ModRecord =>
+    record({ appId: 'local_abc', heartbeatAt: now, ...over })
+  const worked = (over: Partial<TurnRecord> = {}): TurnRecord => turn({ endedAt: T0, toolCount: 3, ...over })
+
+  test('a tool result gives its text unless the call failed', () => {
+    expect(appText(result('[]'))).toBe('[]')
+    expect(appText(result('no such session', true))).toBe(null)
+    expect(appText({ isError: false, content: [] })).toBe(null)
+    expect(appText({ isError: false, content: [{ type: 'image', data: 'x' }, { type: 'text', text: '{}' }] })).toBe('{}')
+    expect(appText(undefined)).toBe(null)
+  })
+
+  test('the list parses into the fields the board uses', () => {
+    const rows = parseAppSessions(appText(result(LISTED)))
+    expect(rows?.map(r => [r.sessionId, r.state, r.parentId, r.name, r.pid, r.live])).toEqual([
+      ['local_parent', 'idle', null, null, 60508, true],
+      // nestedUnder names the parent; startedBy only when it is absent.
+      ['local_child', 'working', 'local_parent', 'a-3', 12520, true],
+    ])
+    expect(rows?.[0]?.lastActivityAt).toBe(Date.parse('2026-12-21T01:33:42.577Z'))
+    expect(rows?.[0]?.link).toBe('claude://claude.ai/epitaxy/local_parent')
+    expect(parseAppSessions(JSON.stringify([{ sessionId: 'local_a', startedBy: 'local_b', state: 'napping' }]))).toEqual([
+      app({ sessionId: 'local_a', title: null, cwd: '', pid: null, live: null, state: null, lastActivityAt: null, link: null, parentId: 'local_b' }),
+    ])
+    // Only the app's own scheme is kept as a link.
+    expect(parseAppSessions(JSON.stringify([{ sessionId: 'local_a', link: 'https://example.com/x' }]))?.[0]?.link).toBe(null)
+  })
+
+  test('an answer that is no list reads as the app not saying', () => {
+    expect(parseAppSessions(null)).toBe(null)
+    expect(parseAppSessions('Session list unavailable')).toBe(null)
+    expect(parseAppSessions('{"sessions":[]}')).toBe(null)
+    expect(parseAppSessions('[{"id":1},{"id":2}]')).toBe(null)
+    expect(parseAppSessions('[]')).toEqual([])
+    expect(parseAppSession('[]')).toBe(null)
+    expect(parseAppSession('{not json')).toBe(null)
+    expect(parseAppSession(JSON.stringify({ sessionId: 'local_self', state: 'needs_input' }))?.state).toBe('needs_input')
+  })
+
+  test('this session joins the list, which leaves it out', () => {
+    const self = app({ sessionId: 'local_self', pid: null, live: null })
+    expect(appSessionsOf([app()], self)?.map(a => a.sessionId)).toEqual(['local_abc', 'local_self'])
+    expect(appSessionsOf([app(), app({ sessionId: 'local_self' })], self)?.length).toBe(2)
+    expect(appSessionsOf([app()], null)?.length).toBe(1)
+    expect(appSessionsOf(null, self)).toBe(null)
+    // Nobody named at all: the app cannot say.
+    expect(appSessionsOf([], null)).toBe(null)
+  })
+
+  test('a list from another session already holds this one', () => {
+    const self = app({ sessionId: 'local_self', title: 'Kept', state: null })
+    const fresher = app({ sessionId: 'local_self', title: 'From the list', state: 'working' })
+    expect(appSessionsOf([app(), fresher], self)).toEqual([app(), fresher])
+  })
+
+  test('the shared list reads back as written, for 30 seconds', () => {
+    const sessions = [app(), app({ sessionId: 'local_child', parentId: 'local_abc', name: 'a-1', state: 'unread' })]
+    const read = parseSharedApp(sharedAppText({ at: T0, sessions }))
+    expect(read).toEqual({ at: T0, sessions })
+    expect(isSharedFresh(read, T0 + 29 * SECOND)).toBe(true)
+    expect(isSharedFresh(read, T0 + 30 * SECOND)).toBe(false)
+    // Stamped well ahead of this clock: not to be trusted.
+    expect(isSharedFresh(read, T0 - MINUTE)).toBe(false)
+    expect(isSharedFresh(null, T0)).toBe(false)
+  })
+
+  test('a shared list of another shape reads as absent', () => {
+    const sessions = [app()]
+    expect(parseSharedApp(JSON.stringify({ v: 2, at: T0, sessions }))).toBe(null)
+    expect(parseSharedApp(JSON.stringify({ v: 1, sessions }))).toBe(null)
+    expect(parseSharedApp(JSON.stringify({ v: 1, at: T0, sessions: 'none' }))).toBe(null)
+    expect(parseSharedApp(JSON.stringify({ v: 1, at: T0, sessions: [{ title: 'No id' }] }))).toBe(null)
+    expect(parseSharedApp('{"v":1,"at":')).toBe(null)
+    // A link of another scheme is dropped on the way in, as from the app.
+    const odd = parseSharedApp(JSON.stringify({ v: 1, at: T0, sessions: [{ ...app(), link: 'file:///c:/x.cmd' }] }))
+    expect(odd?.sessions[0]?.link).toBe(null)
+  })
+
+  test('each session waits its own while before asking', () => {
+    const waits = ['a1f3', 'b72c', 'c9d0', 'self'].map(jitterOf)
+    expect(waits.every(ms => ms >= 0 && ms <= APP_JITTER_MS)).toBe(true)
+    expect(new Set(waits).size > 1).toBe(true)
+    expect(jitterOf('a1f3')).toBe(jitterOf('a1f3'))
+  })
+
+  test('the app list decides who is on the board', () => {
+    const rows = buildBoard(
+      at(T0, {
+        app: [
+          app({ sessionId: 'local_a', title: 'Search', cwd: 'D:\\kb', link: 'claude://claude.ai/epitaxy/local_a' }),
+          app({ sessionId: 'local_b', title: 'Closed', live: false }),
+          app({ sessionId: 'local_c', title: 'Put away', isArchived: true }),
+          app({ sessionId: 'local_self', title: 'Here', pid: null, live: null }),
+        ],
+        selfAppId: 'local_self',
+        // Sessions files unreadable: the app's list is enough.
+        sessions: null,
+      }),
+    )
+    expect(rows.map(r => [r.title, r.state, r.project, r.isSelf, r.isTerminal, r.hasMod, r.hostSessionId])).toEqual([
+      ['Here', 'running', 'erp', true, false, false, 'local_self'],
+      ['Search', 'running', 'kb', false, false, false, 'local_a'],
+    ])
+    expect(rows[1]?.link).toBe('claude://claude.ai/epitaxy/local_a')
+    // No file names it: the app's id stands in for Claude Code's.
+    expect(rows[1]?.sessionId).toBe('local_a')
+  })
+
+  test('a record joins its app row by the app id it carries', () => {
+    const [row] = buildBoard(
+      at(T0 + MINUTE, {
+        app: [app()],
+        sessions: null,
+        records: [joined(T0 + MINUTE, { sessionId: 'cc-1', branch: 'feat-x', turn: turn({ phase: 'verify' }) })],
+        selfId: 'cc-1',
+      }),
+    )
+    expect([row?.sessionId, row?.hasMod, row?.phase, row?.branch, row?.isSelf]).toEqual(['cc-1', true, 'verify', 'feat-x', true])
+  })
+
+  test('a record written before the app id joins through its sessions file', () => {
+    const rows = buildBoard(
+      at(T0 + MINUTE, {
+        app: [app()],
+        sessions: [entry({ sessionId: 'cc-1', hostSessionId: 'local_abc', status: 'busy' })],
+        records: [record({ sessionId: 'cc-1', heartbeatAt: T0 + MINUTE, turn: turn({ phase: 'implement' }) })],
+      }),
+    )
+    // One row, not one from each source.
+    expect(rows.map(r => [r.sessionId, r.hasMod, r.phase, r.hostSessionId])).toEqual([['cc-1', true, 'implement', 'local_abc']])
+  })
+
+  test('after a clear the record still written is the one joined', () => {
+    const [row] = buildBoard(
+      at(T0 + 5 * MINUTE, {
+        app: [app()],
+        sessions: null,
+        records: [
+          joined(T0, { sessionId: 'before-clear', turn: turn() }),
+          joined(T0 + 5 * MINUTE, { sessionId: 'after-clear', turn: turn({ phase: 'explore', startedAt: T0 + 4 * MINUTE }) }),
+        ],
+      }),
+    )
+    expect(row?.sessionId).toBe('after-clear')
+  })
+
+  test('a terminal session only the sessions files know stays, once', () => {
+    const sessions = [
+      entry({ sessionId: 'cc-1', hostSessionId: 'local_abc', status: 'busy' }),
+      entry({ sessionId: 'term', pid: 300, hostSessionId: null, entrypoint: 'cli', status: 'busy', name: 'In a terminal' }),
+      entry({ sessionId: 'dead', pid: 400, hostSessionId: null, entrypoint: 'cli', status: 'busy', name: 'Gone' }),
+    ]
+    expect(unlistedEntries(sessions, [app()]).map(e => e.sessionId)).toEqual(['term', 'dead'])
+    const rows = buildBoard(at(T0, { app: [app()], sessions, alive: new Set([300]) }))
+    expect(rows.map(r => [r.title, r.isTerminal, r.state])).toEqual([
+      ['In a terminal', true, 'running'],
+      ['Invoice export', false, 'running'],
+    ])
+    // The app's word on its own sessions needs no process check: pid 100 is not in `alive`.
+    expect(rows.some(r => r.sessionId === 'cc-1')).toBe(true)
+  })
+
+  test('a session the app says is closed is gone, whatever its files say', () => {
+    const rows = buildBoard(
+      at(T0, {
+        app: [app({ live: false })],
+        sessions: [entry({ sessionId: 'cc-1', hostSessionId: 'local_abc', status: 'busy' })],
+        records: [record({ sessionId: 'cc-1', turn: turn() })],
+      }),
+    )
+    expect(rows).toEqual([])
+  })
+
+  test('a session whose record says it ended is gone before the app is asked again', () => {
+    const closed = buildBoard(
+      at(T0, { app: [app()], sessions: null, records: [joined(T0, { endedAt: T0, turn: turn() })] }),
+    )
+    expect(closed).toEqual([])
+    // Cleared, not closed: the record that took over keeps the row.
+    const cleared = buildBoard(
+      at(T0, {
+        app: [app()],
+        sessions: null,
+        records: [joined(T0, { sessionId: 'old', endedAt: T0 }), joined(T0, { sessionId: 'new', turn: turn() })],
+      }),
+    )
+    expect(cleared.map(r => r.sessionId)).toEqual(['new'])
+  })
+
+  test("without a record the app's mark is the state", () => {
+    const stateAt = (state: AppSession['state'], now = T0) => {
+      const [row] = buildBoard(at(now, { app: [app({ state })], sessions: null }))
+      return row === undefined ? null : [row.state, row.isUnread]
+    }
+    expect(stateAt('needs_input')).toEqual(['waiting', false])
+    expect(stateAt('failed')).toEqual(['failed', false])
+    expect(stateAt('working')).toEqual(['running', false])
+    expect(stateAt('unread')).toEqual(['done', true])
+    // Idle with nothing known to have finished: not shown, as before.
+    expect(stateAt('idle')).toBe(null)
+    // The app cannot say, and no file can either.
+    expect(stateAt(null)).toBe(null)
+  })
+
+  test('a mark the app left out falls back to the sessions file', () => {
+    const [row] = buildBoard(
+      at(T0, { app: [app({ state: null })], sessions: [entry({ sessionId: 'cc-1', hostSessionId: 'local_abc', status: 'busy' })] }),
+    )
+    expect(row?.state).toBe('running')
+  })
+
+  test('with a record, needs_input waits and keeps the reason the mod knows', () => {
+    const now = T0 + MINUTE
+    const [asked] = buildBoard(
+      at(now, {
+        app: [app({ state: 'needs_input' })],
+        sessions: null,
+        records: [joined(now, { turn: turn(), waiting: { since: T0, tool: 'Bash' } })],
+      }),
+    )
+    expect(asked?.state).toBe('waiting')
+    expect(asked === undefined ? '' : urgentText(asked, STRINGS.en)).toBe('waiting for approval: Bash')
+    // A finished turn that left a question: the app knows, the record does not.
+    const [left] = buildBoard(at(now, { app: [app({ state: 'needs_input' })], sessions: null, records: [joined(now, { turn: worked() })] }))
+    expect(left?.state).toBe('waiting')
+    expect(left === undefined ? '' : urgentText(left, STRINGS['zh-TW'])).toBe('等你輸入')
+    // The mod sees a dialog before the app does.
+    const early = appStateOf(app({ state: 'working' }), null, joined(now, { turn: turn(), waiting: { since: T0, tool: 'Bash' } }), at(now))
+    expect(early?.state).toBe('waiting')
+  })
+
+  test('with a record, failed needs you', () => {
+    const now = T0 + 2 * MINUTE
+    const rows = buildBoard(
+      at(now, { app: [app({ state: 'failed', lastActivityAt: T0 })], sessions: null, records: [joined(now, { turn: turn() })] }),
+    )
+    expect(rows.map(r => [r.state, r.sinceMin])).toEqual([['failed', 2]])
+    expect(sectionsOf(rows).urgent.length).toBe(1)
+    expect(urgentText(rows[0] ?? ({} as never), STRINGS['zh-TW'])).toBe('執行失敗')
+    expect(statusLine(rows)).toBe('❌1')
+    expect(bandOf(rows, 'auto')?.urgent.length).toBe(1)
+  })
+
+  test('with a record, working keeps the phase, the action and stuck', () => {
+    const quiet = turn({ phase: 'implement', toolCount: 1, recent: [{ at: T0, label: 'Edit core.ts' }] })
+    const [running] = buildBoard(
+      at(T0 + MINUTE, { app: [app()], sessions: null, records: [joined(T0 + MINUTE, { turn: quiet })] }),
+    )
+    expect([running?.state, running?.phase, running?.action]).toEqual(['running', 'implement', 'Edit core.ts'])
+    const [stuck] = buildBoard(
+      at(T0 + 11 * MINUTE, { app: [app()], sessions: null, records: [joined(T0 + 11 * MINUTE, { turn: quiet })] }),
+    )
+    expect([stuck?.state, stuck?.sinceMin]).toEqual(['stuck', 11])
+    // The mod there stopped writing while the app still sees work.
+    const [silent] = buildBoard(at(T0 + 5 * MINUTE, { app: [app()], sessions: null, records: [joined(T0, { turn: quiet })] }))
+    expect(silent?.state).toBe('offline')
+    // The app sees work the record's ended turn does not: background work.
+    const [after] = buildBoard(at(T0 + MINUTE, { app: [app()], sessions: null, records: [joined(T0 + MINUTE, { turn: worked() })] }))
+    expect(after?.state).toBe('running')
+  })
+
+  test('with a record, idle is finished and read for 30 minutes', () => {
+    const stateAt = (state: AppSession['state'], now: number, t: TurnRecord = worked(), dismissedAt = 0) =>
+      appStateOf(app({ state }), null, joined(now, { turn: t }), at(now, { dismissedAt }))
+    expect(stateAt('idle', T0 + 29 * MINUTE)).toEqual({ state: 'done', isUnread: false })
+    expect(stateAt('idle', T0 + 31 * MINUTE)).toBe(null)
+    // A plain answer and an aborted turn are no finished work, read or not.
+    expect(stateAt('idle', T0 + MINUTE, worked({ toolCount: 0 }))).toBe(null)
+    expect(stateAt('unread', T0 + MINUTE, worked({ toolCount: 0 }))).toBe(null)
+    expect(stateAt('unread', T0 + MINUTE, worked({ isAborted: true }))).toBe(null)
+    // No turn under the mod yet: nothing finished to show.
+    expect(appStateOf(app({ state: 'idle' }), null, joined(T0), at(T0))).toBe(null)
+  })
+
+  test('unread stays listed past 30 minutes, until read or cleared', () => {
+    const stateAt = (state: AppSession['state'], now: number, dismissedAt = 0) =>
+      appStateOf(app({ state }), null, joined(now, { turn: worked() }), at(now, { dismissedAt }))
+    expect(stateAt('unread', T0 + 29 * MINUTE)).toEqual({ state: 'done', isUnread: true })
+    expect(stateAt('unread', T0 + 5 * 60 * MINUTE)).toEqual({ state: 'done', isUnread: true })
+    // Looked at: the 30 minutes apply again.
+    expect(stateAt('idle', T0 + 5 * 60 * MINUTE)).toBe(null)
+    // × clears it like any finished row.
+    expect(stateAt('unread', T0 + 5 * 60 * MINUTE, T0 + MINUTE)).toBe(null)
+
+    // Without a record the app's last activity stands for the end.
+    const late = T0 + 5 * 60 * MINUTE
+    const rows = buildBoard(at(late, { app: [app({ state: 'unread' })], sessions: null }))
+    expect(rows.map(r => [r.state, r.isUnread, r.sinceMin])).toEqual([['done', true, 300]])
+    expect(unreadCount(rows)).toBe(1)
+    expect(statusLine(rows)).toBe('🟢1')
+    expect(buildBoard(at(late, { app: [app({ state: 'unread' })], sessions: null, dismissedAt: T0 + MINUTE }))).toEqual([])
+  })
+
+  test('a record newer than the app was asked knows better', () => {
+    // Asked at T0, when the turn had not begun; the list is reused until it is due again.
+    const started = joined(T0 + 3 * SECOND, { turn: turn({ startedAt: T0 + 2 * SECOND, lastActivityAt: T0 + 2 * SECOND }) })
+    const stale = input({ now: T0 + 3 * SECOND, appAt: T0 })
+    expect(appStateOf(app({ state: 'idle' }), null, started, stale)?.state).toBe('running')
+    expect(appStateOf(app({ state: 'needs_input' }), null, started, stale)?.state).toBe('running')
+    // Asked after the turn's last sign of life, and the app calls it idle: the end was missed.
+    const quiet = joined(T0 + MINUTE, { turn: turn() })
+    expect(appStateOf(app({ state: 'idle' }), null, quiet, at(T0 + MINUTE))).toBe(null)
+    expect(appStateOf(app({ state: 'unread' }), null, quiet, at(T0 + MINUTE))).toEqual({ state: 'done', isUnread: true })
+  })
+
+  test('a session follows the one it sits under within a section', () => {
+    const rows = buildBoard(
+      at(T0, {
+        app: [
+          app({ sessionId: 'local_p', title: 'Zeta plan' }),
+          app({ sessionId: 'local_c1', title: 'Alpha step', parentId: 'local_p', name: 'a-1' }),
+          app({ sessionId: 'local_g', title: 'Beta sub-step', parentId: 'local_c1' }),
+          app({ sessionId: 'local_o', title: 'Middle' }),
+          // Its parent waits, in another section: ordered as any other row.
+          app({ sessionId: 'local_w', title: 'Waiting parent', state: 'needs_input' }),
+          app({ sessionId: 'local_c2', title: 'Aardvark', parentId: 'local_w' }),
+          // Its parent is not on the board at all.
+          app({ sessionId: 'local_c3', title: 'Orphan', parentId: 'local_gone' }),
+        ],
+        sessions: null,
+      }),
+    )
+    const { urgent, working } = sectionsOf(rows)
+    expect(urgent.map(r => r.title)).toEqual(['Waiting parent'])
+    expect(working.map(r => r.title)).toEqual(['Aardvark', 'Middle', 'Orphan', 'Zeta plan', 'Alpha step', 'Beta sub-step'])
+    expect(working.find(r => r.title === 'Alpha step')?.name).toBe('a-1')
+    expect(working.find(r => r.title === 'Alpha step')?.parentId).toBe('local_p')
+    // Two that name each other keep their order rather than vanish.
+    const loop = rows.filter(r => r.title === 'Middle' || r.title === 'Orphan')
+    const [a, b] = loop
+    const tied = a === undefined || b === undefined ? [] : [{ ...a, parentId: b.hostSessionId }, { ...b, parentId: a.hostSessionId }]
+    expect(nestRows(tied).map(r => r.title)).toEqual(['Middle', 'Orphan'])
+  })
+
+  test('a toast for a session that fails, once', () => {
+    const working = buildBoard(at(T0, { app: [app()], sessions: null }))
+    const failed = buildBoard(at(T0, { app: [app({ state: 'failed' })], sessions: null }))
+    expect(transitions(statesOf(working), failed).map(t => t.kind)).toEqual(['failed'])
+    expect(transitions(statesOf(failed), failed)).toEqual([])
+    const unread = buildBoard(at(T0, { app: [app({ state: 'unread' })], sessions: null }))
+    expect(transitions(statesOf(working), unread).map(t => t.kind)).toEqual(['done'])
+    expect(transitions(statesOf(unread), unread)).toEqual([])
+  })
+
+  test('a record carries its app id through parsing, and one without still parses', () => {
+    expect(parseModRecord(JSON.stringify(record({ appId: 'local_abc' })))?.appId).toBe('local_abc')
+    expect(parseModRecord(JSON.stringify(record()))?.appId).toBe(undefined)
   })
 })

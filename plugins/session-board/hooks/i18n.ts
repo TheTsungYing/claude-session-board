@@ -10,9 +10,13 @@ export type Strings = {
   needsYou: string
   inProgress: string
   finished: (n: number) => string
+  /** Beside the finished count: how many of them nobody has looked at. */
+  unreadCount: (n: number) => string
+  /** On a finished row not looked at yet. */
+  unread: string
   clearDone: string
   empty: string
-  /** Only sessions running this mod show: the sessions files could not be read. */
+  /** Only sessions running this mod show: neither the app's list nor the sessions files could be read. */
   fallback: string
   here: string
   terminal: string
@@ -23,6 +27,8 @@ export type Strings = {
   waitAnswer: string
   waitInput: string
   waitFor: (reason: string) => string
+  /** Why a failed session needs you. */
+  failed: string
   /** A phase as the bar names it, and as the steps on hover do. */
   steps: Record<Phase, string>
   running: string
@@ -39,6 +45,7 @@ export type Strings = {
   took: (duration: string) => string
   toastWaiting: (title: string, reason: string) => string
   toastDone: (title: string) => string
+  toastFailed: (title: string) => string
   /** The latest action and when it began. */
   actionAt: (action: string, when: string) => string
   /** The band. */
@@ -73,6 +80,8 @@ const en: Strings = {
   needsYou: 'Needs you',
   inProgress: 'In progress',
   finished: n => `Finished ${n}`,
+  unreadCount: n => `${n} unread`,
+  unread: 'unread',
   clearDone: '× Clear',
   empty: 'No session is working or recently finished.',
   fallback: "Claude Code's session list could not be read: only sessions running this mod show.",
@@ -83,6 +92,7 @@ const en: Strings = {
   waitAnswer: 'waiting for your answer',
   waitInput: 'waiting for your input',
   waitFor: reason => `waiting: ${reason}`,
+  failed: 'stopped on an error',
   steps: { explore: 'Explore', implement: 'Build', verify: 'Verify', wrapup: 'Wrap up' },
   running: 'Running',
   stuck: minutes => `no progress for ${minutes}`,
@@ -95,6 +105,7 @@ const en: Strings = {
   took: duration => `took ${duration}`,
   toastWaiting: (title, reason) => `“${title}” ${reason}`,
   toastDone: title => `“${title}” finished`,
+  toastFailed: title => `“${title}” stopped on an error`,
   actionAt: (action, when) => `${action} (${when})`,
   needYouMany: n => `${n} sessions need you`,
   workingCount: n => `${n} in progress`,
@@ -124,6 +135,8 @@ const zhTW: Strings = {
   needsYou: '需要你',
   inProgress: '進行中',
   finished: n => `已完成 ${n}`,
+  unreadCount: n => `${n} 未讀`,
+  unread: '未讀',
   clearDone: '× 收起',
   empty: '目前沒有執行中或剛完成的 session。',
   fallback: '讀不到 Claude Code 的 session 清單，只顯示有載入這個 mod 的 session。',
@@ -134,6 +147,7 @@ const zhTW: Strings = {
   waitAnswer: '等你回答',
   waitInput: '等你輸入',
   waitFor: reason => `等你：${reason}`,
+  failed: '執行失敗',
   steps: { explore: '探索', implement: '實作', verify: '驗證', wrapup: '收尾' },
   running: '執行中',
   stuck: minutes => `卡住 ${minutes}`,
@@ -146,6 +160,7 @@ const zhTW: Strings = {
   took: duration => `用時 ${duration}`,
   toastWaiting: (title, reason) => `「${title}」${reason}`,
   toastDone: title => `「${title}」完成了`,
+  toastFailed: title => `「${title}」執行失敗`,
   actionAt: (action, when) => `${action}（${when}）`,
   needYouMany: n => `${n} 個 session 需要你`,
   workingCount: n => `${n} 進行中`,

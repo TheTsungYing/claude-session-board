@@ -1,5 +1,7 @@
 import type {
   AgentRecord,
+  AppSession,
+  AppState,
   BandDetail,
   BandMode,
   BoardRow,
@@ -30,12 +32,49 @@ export const STALE_FILE_MS = 24 * HOUR
 /** How often the poll asks the system which processes are alive. */
 export const PID_CHECK_MS = 15 * SECOND
 
+/** The desktop app's MCP server that lists its sessions. */
+export const APP_SERVER = 'ccd_session_mgmt'
+/**
+ * Sessions asked of the app at once, most recent first; its own default is
+ * 20. A live session past the list's end still shows, from its sessions file.
+ */
+export const APP_LIMIT = 30
+/**
+ * How long an answer from the app stands before it is asked again. The app
+ * answers one ask at a time and takes about half a second for 50 rows
+ * (measured on 2.1.353: median 566 ms, worst 1550 ms, five at once 2.6 s),
+ * so one answer is kept in APP_FILE and shared by every session rather than
+ * read each poll. Records and sessions files, read each poll, override it
+ * where they changed since.
+ */
+export const APP_POLL_MS = 30 * SECOND
+/** How often a session asks the app about itself again once it knows its id there: its own record says the rest. */
+export const SELF_POLL_MS = 5 * MINUTE
+/**
+ * Failed asks in a row up to which the app is asked again on the next poll;
+ * after them only every APP_POLL_MS: no desktop app hosts the session.
+ */
+export const APP_FAILURES = 3
+/** A source may trail an event by this much before its word counts against a newer one. */
+export const LAG_MS = 10 * SECOND
+
 /** Actions a turn keeps for the details. */
 export const MAX_RECENT = 6
 /** Characters of the prompt a turn keeps. */
 export const MAX_TEXT = 120
 
 export const LANGUAGES: readonly Language[] = ['en', 'zh-TW']
+
+/**
+ * The file in the board folder that holds the app's session list as the last
+ * session to ask read it, for every session to use until it is due again.
+ * Like DISMISSED_FILE its name starts with `_`, so it is never read as a
+ * record. The stale-file sweep may take it once it is a day old: the next
+ * ask writes it anew.
+ */
+export const APP_FILE = '_app.json'
+/** The shape APP_FILE is written in; a file of another version reads as absent. */
+export const APP_FILE_VERSION = 1
 
 /** The file in the board folder that holds when × was last pressed. */
 export const DISMISSED_FILE = '_dismissed.json'
@@ -221,6 +260,163 @@ export const parseModRecord = (text: string): ModRecord | null => {
 
 export const parseDismissed = (text: string): number => num(parseJson(text)?.at) ?? 0
 
+// ---- The desktop app's session list
+
+/**
+ * The text of an MCP tool result as `$.mcp.call` hands it over: its first
+ * text block. Null for a failed call, or one with no text.
+ */
+export const appText = (result: unknown): string | null => {
+  if (result === null || typeof result !== 'object') return null
+  const { isError, content } = result as { isError?: unknown; content?: unknown }
+  if (isError === true || !Array.isArray(content)) return null
+  for (const block of content as unknown[]) {
+    if (block === null || typeof block !== 'object') continue
+    const { type, text } = block as { type?: unknown; text?: unknown }
+    if (type === 'text' && typeof text === 'string' && text.trim() !== '') return text
+  }
+  return null
+}
+
+const APP_STATES: readonly AppState[] = ['needs_input', 'failed', 'working', 'unread', 'idle']
+
+type Raw = Record<string, unknown>
+
+/**
+ * One session from the fields the app's answer and the shared file have in
+ * common; `lastActivityAt` and `parentId`, which the two spell differently,
+ * are handed in.
+ */
+const appSessionFrom = (
+  raw: unknown,
+  lastActivityAt: (o: Raw) => number | null,
+  parentId: (o: Raw) => string | null,
+): AppSession | null => {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Raw
+  const sessionId = str(o.sessionId)
+  if (sessionId === null) return null
+  const link = str(o.link)
+  return {
+    sessionId,
+    title: str(o.title),
+    cwd: str(o.cwd) ?? '',
+    pid: num(o.pid),
+    live: typeof o.live === 'boolean' ? o.live : null,
+    isArchived: o.isArchived === true,
+    state: APP_STATES.find(state => state === o.state) ?? null,
+    lastActivityAt: lastActivityAt(o),
+    // Handed to the system to open: nothing but the app's own scheme goes through.
+    link: link !== null && /^claude:\/\//i.test(link) ? link : null,
+    name: str(o.name),
+    parentId: parentId(o),
+  }
+}
+
+/** A session as the app answers it: the time an ISO string, the parent under `nestedUnder` or `startedBy`. */
+const appSessionOf = (raw: unknown): AppSession | null =>
+  appSessionFrom(
+    raw,
+    o => {
+      const at = Date.parse(str(o.lastActivityAt) ?? '')
+      return Number.isFinite(at) ? at : null
+    },
+    o => str(o.nestedUnder) ?? str(o.startedBy),
+  )
+
+/** The app's answer about one session (`get_session`), or null when it is not one. */
+export const parseAppSession = (text: string | null): AppSession | null => {
+  if (text === null) return null
+  try {
+    return appSessionOf(JSON.parse(text))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The app's session list (`list_sessions`), or null when the text is not one:
+ * no JSON array, or rows of which none has a session id.
+ */
+export const parseAppSessions = (text: string | null): AppSession[] | null => {
+  if (text === null) return null
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(raw)) return null
+  const rows = (raw as unknown[]).flatMap(one => appSessionOf(one) ?? [])
+  return raw.length > 0 && rows.length === 0 ? null : rows
+}
+
+/**
+ * The app's sessions with the asking one, which its list leaves out, added.
+ * Null when the list could not be read, or when the app named no session at
+ * all: it cannot say, and the sessions files decide.
+ */
+export const appSessionsOf = (listed: AppSession[] | null, self: AppSession | null): AppSession[] | null => {
+  if (listed === null) return null
+  // A list another session asked for holds this one already, and newer.
+  const all = self === null || listed.some(a => a.sessionId === self.sessionId) ? listed : [...listed, self]
+  return all.length === 0 ? null : all
+}
+
+/** The app's sessions as one session read them at `at`, for all to share. */
+export type SharedApp = { at: number; sessions: AppSession[] }
+
+/**
+ * What APP_FILE holds: the list with the session that asked for it added, so
+ * it is whole for every reader, and when it was read.
+ */
+export const sharedAppText = (shared: SharedApp): string => JSON.stringify({ v: APP_FILE_VERSION, ...shared })
+
+/** APP_FILE's content, or null when it is not one this version writes. */
+export const parseSharedApp = (text: string): SharedApp | null => {
+  const raw = parseJson(text)
+  const at = num(raw?.at)
+  if (raw === null || raw.v !== APP_FILE_VERSION || at === null || !Array.isArray(raw.sessions)) return null
+  const sessions = (raw.sessions as unknown[]).flatMap(
+    one =>
+      appSessionFrom(
+        one,
+        o => num(o.lastActivityAt),
+        o => str(o.parentId),
+      ) ?? [],
+  )
+  return sessions.length === 0 ? null : { at, sessions }
+}
+
+/** Whether a shared list still stands at `now`: read less than APP_POLL_MS ago, and not in the future. */
+export const isSharedFresh = (shared: SharedApp | null, now: number): shared is SharedApp =>
+  shared !== null && shared.at <= now + LAG_MS && now - shared.at < APP_POLL_MS
+
+/** The most a session waits past APP_POLL_MS before it asks the app itself. */
+export const APP_JITTER_MS = 2 * POLL_MS
+
+/**
+ * How long past APP_POLL_MS this session waits before it asks: a fixed part
+ * of APP_JITTER_MS drawn from its id. Sessions that find the shared list
+ * stale in the same few seconds then ask one after another, and all but the
+ * first find the list the first one wrote.
+ */
+export const jitterOf = (sessionId: string): number => {
+  let hash = 0
+  for (const ch of sessionId) hash = (hash * 31 + (ch.codePointAt(0) ?? 0)) % 9973
+  return Math.round((hash / 9973) * APP_JITTER_MS)
+}
+
+/**
+ * The sessions files of sessions the app's list does not hold: terminal
+ * sessions, and desktop ones past the list's end. Only these need the
+ * process check; the app says itself whether the ones it lists are live.
+ */
+export const unlistedEntries = (sessions: readonly SessionEntry[], app: readonly AppSession[]): SessionEntry[] => {
+  const listed = new Set(app.map(a => a.sessionId))
+  return sessions.filter(entry => entry.hostSessionId === null || !listed.has(entry.hostSessionId))
+}
+
 /** PIDs from `tasklist /FO CSV /NH` (Windows) or `ps -A -o pid=`. */
 export const parsePids = (stdout: string): Set<number> => {
   const pids = new Set<number>()
@@ -381,6 +577,15 @@ export const withLines = (turn: TurnRecord, delta: { added: number; removed: num
 // ---- The board
 
 export type BoardInput = {
+  /**
+   * The desktop app's sessions, this one included, or null when the app
+   * could not say: the sessions files alone then decide who is on the board.
+   */
+  app: AppSession[] | null
+  /** When `app` was read. A record or sessions file that changed since knows better than it. */
+  appAt: number
+  /** This session's id in the app, or null when unknown. */
+  selfAppId: string | null
   /** Claude Code's sessions files, or null when they could not be read. */
   sessions: SessionEntry[] | null
   records: ModRecord[]
@@ -448,18 +653,87 @@ export const stateOf = (
   return null
 }
 
-const isPlaceholderName = (name: string | null): boolean => name === null || /^new session$/i.test(name)
+/** A row's state, and whether the app marks a finished one unread. */
+export type Shown = { state: RowState; isUnread: boolean }
 
-const toRow = (
+const shown = (state: RowState | null, isUnread = false): Shown | null => (state === null ? null : { state, isUnread })
+
+/**
+ * The state of a session the desktop app lists, or null when it stays off
+ * the board. The app's mark decides where the mod has nothing better: the
+ * mod's record still tells a stuck turn from a running one, knows a dialog
+ * the moment it opens, and knows a plain answer from finished work. A record
+ * or sessions file that changed after the app was asked overrides its mark.
+ */
+export const appStateOf = (
+  app: AppSession,
   entry: SessionEntry | null,
   record: ModRecord | null,
-  state: RowState,
+  input: Pick<BoardInput, 'now' | 'stuckMs' | 'dismissedAt' | 'appAt'>,
+): Shown | null => {
+  const { now, stuckMs, dismissedAt, appAt } = input
+  const isFresh = record !== null && now - record.heartbeatAt <= OFFLINE_MS
+  const turn = record?.turn ?? null
+  const newest = Math.max(
+    entry?.statusUpdatedAt ?? 0,
+    isFresh ? Math.max(turn?.startedAt ?? 0, turn?.endedAt ?? 0, record.waiting?.since ?? 0) : 0,
+  )
+  if (app.state === null || newest > appAt) return shown(stateOf(entry, record, now, stuckMs, dismissedAt))
+
+  const isModWaiting =
+    record?.waiting != null && isFresh && (entry === null || (entry.statusUpdatedAt ?? 0) <= record.waiting.since)
+  if (app.state === 'needs_input' || entry?.status === 'waiting' || isModWaiting) return shown('waiting')
+  if (app.state === 'failed') return shown('failed')
+
+  // The mod there stopped writing while the app still sees work.
+  if (record !== null && !isFresh && app.state === 'working') return shown('offline')
+
+  const isUnread = app.state === 'unread'
+  if (isFresh && turn !== null) {
+    // The mod knows a turn's start and end first; the app (or the sessions
+    // file) idle well after the turn's last activity means it missed the end.
+    const isMissedEnd =
+      isRunning(turn) &&
+      (appAt > turn.lastActivityAt + LAG_MS ||
+        (entry?.status === 'idle' && (entry.statusUpdatedAt ?? 0) > turn.lastActivityAt + LAG_MS)) &&
+      app.state !== 'working'
+    const hasPendingAgents = turn.agents.some(a => !a.isDone) && now - turn.lastActivityAt <= stuckMs
+    if ((isRunning(turn) && !isMissedEnd) || hasPendingAgents || app.state === 'working') {
+      return shown(isRunning(turn) && now - turn.lastActivityAt > stuckMs ? 'stuck' : 'running')
+    }
+    if (turn.endedAt !== null) {
+      // Finished work leaves after a while, unless nobody has looked at it yet.
+      const isListed =
+        !turn.isAborted &&
+        turn.toolCount > 0 &&
+        turn.endedAt > dismissedAt &&
+        (isUnread || now - turn.endedAt < DONE_SHOWN_MS)
+      return isListed ? shown('done', isUnread) : null
+    }
+  }
+  // A session that has run no turn under the mod has nothing finished to show.
+  if (isFresh && turn === null && !isUnread) return null
+
+  // Only the app's word is left.
+  if (app.state === 'working') return shown('running')
+  if (!isUnread || (app.lastActivityAt !== null && app.lastActivityAt <= dismissedAt)) return null
+  return shown('done', true)
+}
+
+const isPlaceholderName = (name: string | null | undefined): boolean =>
+  name === null || name === undefined || /^new session$/i.test(name)
+
+const toRow = (
+  app: AppSession | null,
+  entry: SessionEntry | null,
+  record: ModRecord | null,
+  { state, isUnread }: Shown,
   input: BoardInput,
 ): BoardRow => {
   const { now } = input
   const turn = record?.turn ?? null
-  const cwd = record?.cwd ?? entry?.cwd ?? ''
-  const name = entry?.name ?? null
+  const cwd = record?.cwd ?? app?.cwd ?? entry?.cwd ?? ''
+  const name = [app?.title, entry?.name].find(n => !isPlaceholderName(n)) ?? app?.title ?? entry?.name ?? null
   const title = !isPlaceholderName(name)
     ? (name ?? '')
     : turn !== null && turn.text !== ''
@@ -474,19 +748,25 @@ const toRow = (
     elapsedMin = busySince === null ? null : minutes(now - busySince)
   }
   if (state === 'stuck' && turn !== null) sinceMin = minutes(now - turn.lastActivityAt)
-  if (state === 'done' && turn?.endedAt != null) {
-    elapsedMin = minutes(turn.endedAt - turn.startedAt)
-    sinceMin = minutes(now - turn.endedAt)
+  if (state === 'done' || state === 'failed') {
+    const endedAt = turn?.endedAt ?? app?.lastActivityAt ?? null
+    if (state === 'done' && turn?.endedAt != null) elapsedMin = minutes(turn.endedAt - turn.startedAt)
+    sinceMin = endedAt === null ? null : minutes(now - endedAt)
   }
   if (state === 'offline' && record !== null) sinceMin = minutes(now - record.heartbeatAt)
   const latest = state === 'running' || state === 'stuck' ? (turn?.recent.at(-1) ?? null) : null
+  const sessionId = record?.sessionId ?? entry?.sessionId ?? app?.sessionId ?? ''
+  const hostSessionId = app?.sessionId ?? entry?.hostSessionId ?? record?.appId ?? null
 
   return {
-    sessionId: record?.sessionId ?? entry?.sessionId ?? '',
+    // Claude Code's id wherever a file gives it, so a row keeps its id when
+    // the app cannot be asked for a poll.
+    sessionId,
     title,
     project: record?.project ?? projectOf(cwd),
     branch: record?.branch ?? null,
     state,
+    isUnread,
     waitingTool,
     waitingFor: entry?.status === 'waiting' ? entry.waitingFor : null,
     phase: turn?.phase ?? null,
@@ -496,9 +776,13 @@ const toRow = (
     sinceMin,
     added: turn?.added ?? 0,
     removed: turn?.removed ?? 0,
-    isSelf: (record?.sessionId ?? entry?.sessionId) === input.selfId,
-    isTerminal: entry !== null && entry.entrypoint !== 'claude-desktop',
-    hostSessionId: entry?.hostSessionId ?? null,
+    isSelf: sessionId === input.selfId || (hostSessionId !== null && hostSessionId === input.selfAppId),
+    // The app lists none but its own sessions.
+    isTerminal: app === null && entry !== null && entry.entrypoint !== 'claude-desktop',
+    hostSessionId,
+    link: app?.link ?? null,
+    parentId: app?.parentId ?? null,
+    name: app?.name ?? null,
     hasMod: record !== null,
     recent: turn?.recent.map(r => r.label).reverse() ?? [],
     agents: turn?.agents.map((a: AgentRecord) => ({ description: a.description, isDone: a.isDone })) ?? [],
@@ -507,41 +791,80 @@ const toRow = (
   }
 }
 
-/** Waiting first, then by project; within a project stuck, running, offline, done. */
-const ORDER: Record<RowState, number> = { waiting: 0, stuck: 1, running: 2, offline: 3, done: 4 }
+/** Waiting and failed first, then by project; within a project stuck, running, offline, done. */
+const ORDER: Record<RowState, number> = { waiting: 0, failed: 0, stuck: 1, running: 2, offline: 3, done: 4 }
+
+const needsYou = (state: RowState): boolean => state === 'waiting' || state === 'failed'
 
 /**
- * Merges Claude Code's sessions files with the mod's records into the rows
- * the board shows. A session whose sessions file is gone (or whose process
- * died) has closed and drops off at once; when the sessions files cannot be
- * read at all, the mod's records alone decide.
+ * Merges the desktop app's session list, Claude Code's sessions files and
+ * the mod's records into the rows the board shows.
+ *
+ * The app's list decides who is on the board where it can be read: a session
+ * it lists is matched to its record by the app id the record carries, else
+ * through the sessions file naming that id as its host, and shows only while
+ * the app calls it live. Sessions the app does not list (a terminal's) come
+ * from their sessions files as before. Without the app's list the sessions
+ * files decide alone: a session whose file is gone (or whose process died)
+ * has closed and drops off at once. With neither, the mod's records decide.
  */
 export const buildBoard = (input: BoardInput): BoardRow[] => {
-  const { sessions, now, stuckMs, dismissedAt } = input
+  const { app, sessions, now, stuckMs, dismissedAt } = input
   const records = new Map(input.records.filter(r => r.endedAt === null).map(r => [r.sessionId, r]))
   const rows: BoardRow[] = []
+  // Claude Code session ids already on the board, or known to the app.
+  const seen = new Set<string>()
+  // App sessions whose record says they ended: closed since the app was asked.
+  const ended = new Set(input.records.flatMap(r => (r.endedAt !== null && r.appId != null ? [r.appId] : [])))
 
-  if (sessions === null) {
-    for (const record of records.values()) {
-      const state = stateOf(null, record, now, stuckMs, dismissedAt)
-      if (state !== null) rows.push(toRow(null, record, state, input))
+  if (app !== null) {
+    const entryOf = new Map<string, SessionEntry>()
+    for (const entry of sessions ?? []) {
+      if (entry.hostSessionId !== null && !entryOf.has(entry.hostSessionId)) entryOf.set(entry.hostSessionId, entry)
     }
-  } else {
-    const seen = new Set<string>()
-    for (const entry of sessions) {
+    // After a /clear two records name one app session: the one still written wins.
+    const recordOf = new Map<string, ModRecord>()
+    for (const record of records.values()) {
+      if (record.appId == null) continue
+      const known = recordOf.get(record.appId)
+      if (known === undefined || record.heartbeatAt > known.heartbeatAt) recordOf.set(record.appId, record)
+    }
+    const listed = new Set<string>()
+    for (const one of app) {
+      if (listed.has(one.sessionId)) continue
+      listed.add(one.sessionId)
+      const entry = entryOf.get(one.sessionId) ?? null
+      const record = recordOf.get(one.sessionId) ?? (entry === null ? null : (records.get(entry.sessionId) ?? null))
+      if (entry !== null) seen.add(entry.sessionId)
+      if (record !== null) seen.add(record.sessionId)
+      // Closed, or put away: off the board at once, whatever its files say.
+      if (one.isArchived || one.live === false) continue
+      if (record === null && ended.has(one.sessionId)) continue
+      const state = appStateOf(one, entry, record, input)
+      if (state !== null) rows.push(toRow(one, entry, record, state, input))
+    }
+  }
+
+  if (sessions !== null) {
+    for (const entry of app === null ? sessions : unlistedEntries(sessions, app)) {
       if (seen.has(entry.sessionId)) continue
       if (input.alive !== null && !input.alive.has(entry.pid)) continue
       seen.add(entry.sessionId)
       const record = records.get(entry.sessionId) ?? null
       const state = stateOf(entry, record, now, stuckMs, dismissedAt)
-      if (state !== null) rows.push(toRow(entry, record, state, input))
+      if (state !== null) rows.push(toRow(null, entry, record, { state, isUnread: false }, input))
+    }
+  } else if (app === null) {
+    for (const record of records.values()) {
+      const state = stateOf(null, record, now, stuckMs, dismissedAt)
+      if (state !== null) rows.push(toRow(null, null, record, { state, isUnread: false }, input))
     }
   }
 
   return rows.sort(
     (a, b) =>
-      (a.state === 'waiting' ? 0 : 1) - (b.state === 'waiting' ? 0 : 1) ||
-      (a.state === 'waiting' ? 0 : a.project.localeCompare(b.project)) ||
+      (needsYou(a.state) ? 0 : 1) - (needsYou(b.state) ? 0 : 1) ||
+      (needsYou(a.state) ? 0 : a.project.localeCompare(b.project)) ||
       ORDER[a.state] - ORDER[b.state] ||
       a.title.localeCompare(b.title),
   )
@@ -551,17 +874,53 @@ const byProject = (a: BoardRow, b: BoardRow): number =>
   a.project.localeCompare(b.project) || a.title.localeCompare(b.title)
 
 /**
- * The pane's three sections: who waits for you, what is working (stuck and
- * offline included), what finished. A project's sessions sit together; the
- * finished ones latest first.
+ * The rows with each session moved to just after the one it sits under in
+ * the app's sidebar, where both are among them; the rest keep their order.
+ */
+export const nestRows = (rows: readonly BoardRow[]): BoardRow[] => {
+  const ids = new Set(rows.flatMap(r => (r.hostSessionId === null ? [] : [r.hostSessionId])))
+  const children = new Map<string, BoardRow[]>()
+  const roots: BoardRow[] = []
+  for (const row of rows) {
+    const parent = row.parentId
+    if (parent !== null && parent !== row.hostSessionId && ids.has(parent)) {
+      children.set(parent, [...(children.get(parent) ?? []), row])
+    } else {
+      roots.push(row)
+    }
+  }
+  const placed = new Set<BoardRow>()
+  const out: BoardRow[] = []
+  const place = (row: BoardRow): void => {
+    if (placed.has(row)) return
+    placed.add(row)
+    out.push(row)
+    if (row.hostSessionId !== null) (children.get(row.hostSessionId) ?? []).forEach(place)
+  }
+  roots.forEach(place)
+  // Sessions that name each other have no root among them: they keep their order.
+  rows.forEach(place)
+  return out
+}
+
+/**
+ * The pane's three sections: who needs you (waiting or failed), what is
+ * working (stuck and offline included), what finished. A project's sessions
+ * sit together, the finished ones latest first, and a session follows the
+ * one it sits under when both are in a section.
  */
 export type Sections = { urgent: BoardRow[]; working: BoardRow[]; done: BoardRow[] }
 
 export const sectionsOf = (rows: readonly BoardRow[]): Sections => ({
-  urgent: rows.filter(r => r.state === 'waiting').sort(byProject),
-  working: rows.filter(r => r.state === 'running' || r.state === 'stuck' || r.state === 'offline').sort(byProject),
-  done: rows.filter(r => r.state === 'done').sort((a, b) => (a.sinceMin ?? 0) - (b.sinceMin ?? 0) || byProject(a, b)),
+  urgent: nestRows(rows.filter(r => needsYou(r.state)).sort(byProject)),
+  working: nestRows(rows.filter(r => r.state === 'running' || r.state === 'stuck' || r.state === 'offline').sort(byProject)),
+  done: nestRows(
+    rows.filter(r => r.state === 'done').sort((a, b) => (a.sinceMin ?? 0) - (b.sinceMin ?? 0) || byProject(a, b)),
+  ),
 })
+
+/** How many of the rows are finished and not looked at yet. */
+export const unreadCount = (rows: readonly BoardRow[]): number => rows.filter(r => r.isUnread).length
 
 /** Projects with more than one session on the board: those rows show their branch to tell them apart. */
 export const sharedProjects = (rows: readonly BoardRow[]): Set<string> => {
@@ -631,15 +990,19 @@ export const colorsOf = (index: ColorIndex, projects: readonly string[]): Record
 
 export const ICONS: Record<RowState, string> = {
   waiting: '🔴',
+  failed: '❌',
   running: '🟡',
   stuck: '⚠️',
   done: '🟢',
   offline: '⚪',
 }
 
-/** The status line: `🔴1 🟡2 ⚠️1 🟢1`; undefined when the board is empty. */
+/**
+ * The status line: `🔴1 ❌1 🟡2 ⚠️1 🟢1`; undefined when the board is empty.
+ * Finished sessions count once, read or not.
+ */
 export const statusLine = (rows: readonly BoardRow[]): string | undefined => {
-  const states: RowState[] = ['waiting', 'running', 'stuck', 'done', 'offline']
+  const states: RowState[] = ['waiting', 'failed', 'running', 'stuck', 'done', 'offline']
   const parts = states.flatMap(s => {
     const n = rows.filter(r => r.state === s).length
     return n === 0 ? [] : [`${ICONS[s]}${n}`]
@@ -649,7 +1012,7 @@ export const statusLine = (rows: readonly BoardRow[]): string | undefined => {
 
 /**
  * The band above the prompt, over the other sessions: those that need you
- * (waiting, then stuck), those working, and how many finished. Null when the
+ * (waiting, then failed, then stuck), those working, and how many finished. Null when the
  * band is off, or set to show only when needed and nothing is.
  */
 export type Band = { urgent: BoardRow[]; working: BoardRow[]; doneCount: number }
@@ -659,6 +1022,7 @@ export const bandOf = (rows: readonly BoardRow[], mode: BandMode): Band | null =
   const others = rows.filter(r => !r.isSelf)
   const urgent = [
     ...others.filter(r => r.state === 'waiting').sort(byProject),
+    ...others.filter(r => r.state === 'failed').sort(byProject),
     ...others.filter(r => r.state === 'stuck').sort(byProject),
   ]
   if (mode === 'auto' && urgent.length === 0) return null
@@ -679,12 +1043,13 @@ export const bandRows = (band: Band): { rows: BoardRow[]; more: number } => {
   return { rows, more: all.length - rows.length }
 }
 
-export type Transition = { kind: 'waiting' | 'done'; row: BoardRow }
+export type Transition = { kind: 'waiting' | 'failed' | 'done'; row: BoardRow }
 
 /**
  * What changed since the last poll that another session should hear about:
- * a session that started waiting, or one that finished. Nothing on the first
- * poll (`before` null) and nothing about this session itself.
+ * a session that started waiting, one that failed, or one that finished.
+ * Nothing on the first poll (`before` null) and nothing about this session
+ * itself.
  */
 export const transitions = (before: ReadonlyMap<string, RowState> | null, rows: readonly BoardRow[]): Transition[] => {
   if (before === null) return []
@@ -692,6 +1057,7 @@ export const transitions = (before: ReadonlyMap<string, RowState> | null, rows: 
     if (row.isSelf) return []
     const was = before.get(row.sessionId)
     if (row.state === 'waiting' && was !== 'waiting') return [{ kind: 'waiting' as const, row }]
+    if (row.state === 'failed' && was !== 'failed') return [{ kind: 'failed' as const, row }]
     if (row.state === 'done' && was !== undefined && was !== 'done') return [{ kind: 'done' as const, row }]
     return []
   })
@@ -724,9 +1090,9 @@ export const waitingText = (row: BoardRow, s: Strings): string => {
   return s.waitFor(row.waitingFor)
 }
 
-/** Why a row needs you: what it waits for, or how long it has been stuck. */
+/** Why a row needs you: what it waits for, that it failed, or how long it has been stuck. */
 export const urgentText = (row: BoardRow, s: Strings): string =>
-  row.state === 'stuck' ? s.stuck(s.minutes(row.sinceMin ?? 0)) : waitingText(row, s)
+  row.state === 'stuck' ? s.stuck(s.minutes(row.sinceMin ?? 0)) : row.state === 'failed' ? s.failed : waitingText(row, s)
 
 /** What the detailed band leaves out: rows past its last, and the finished sessions; null when nothing. */
 export const restText = (band: Band, more: number, s: Strings): string | null => {

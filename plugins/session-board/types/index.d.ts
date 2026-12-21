@@ -20,8 +20,14 @@ export type Settings = {
 /** How far a turn has got, judged from its tool calls. */
 export type Phase = 'explore' | 'implement' | 'verify' | 'wrapup'
 
-/** What a session shows on the board. Idle sessions are not shown. */
-export type RowState = 'waiting' | 'running' | 'stuck' | 'done' | 'offline'
+/**
+ * What a session shows on the board. Idle sessions are not shown. `failed` is
+ * the desktop app's word: the session stopped on an error and needs a look.
+ */
+export type RowState = 'waiting' | 'failed' | 'running' | 'stuck' | 'done' | 'offline'
+
+/** A session's mark in the desktop app's sidebar. */
+export type AppState = 'needs_input' | 'failed' | 'working' | 'unread' | 'idle'
 
 /** One subagent the main loop started with the Agent tool. */
 export type AgentRecord = {
@@ -73,6 +79,38 @@ export type ModRecord = {
   /** A permission or question dialog open now (classic.PermissionRequest). */
   waiting: { since: number; tool: string } | null
   turn: TurnRecord | null
+  /**
+   * The desktop app's id for this session (`local_<uuid>`), which its session
+   * list is keyed by. Absent in a record written before the field existed and
+   * in a session the app does not host.
+   */
+  appId?: string | null
+}
+
+/**
+ * One session as the desktop app lists it (`ccd_session_mgmt`'s
+ * `list_sessions` and `get_session`), the fields used.
+ */
+export type AppSession = {
+  /** `local_<uuid>`: the app's id, not Claude Code's own session id. */
+  sessionId: string
+  /** The sidebar title. */
+  title: string | null
+  cwd: string
+  pid: number | null
+  /** Whether the session's process runs; null when the app does not say (its answer about the caller). */
+  live: boolean | null
+  isArchived: boolean
+  /** Null when the app cannot say. */
+  state: AppState | null
+  /** Epoch ms. */
+  lastActivityAt: number | null
+  /** `claude://…`, which switches the app to the session. */
+  link: string | null
+  /** A linked session's short name, given by the session that started it. */
+  name: string | null
+  /** The session this one sits under in the sidebar (`nestedUnder`, else `startedBy`). */
+  parentId: string | null
 }
 
 /** One entry of Claude Code's own `~/.claude/sessions/<pid>.json`, the fields used. */
@@ -99,6 +137,8 @@ export type BoardRow = {
   project: string
   branch: string | null
   state: RowState
+  /** Done, and the desktop app marks it unread: it stays listed until looked at. */
+  isUnread: boolean
   /** Why it waits: the tool a dialog asks about, or the sessions file's reason. */
   waitingTool: string | null
   waitingFor: string | null
@@ -107,13 +147,20 @@ export type BoardRow = {
   agentsTotal: number
   /** Running: since the turn began; done: how long the turn took. */
   elapsedMin: number | null
-  /** Stuck: since the last tool call; done: since it finished; offline: since the last heartbeat. */
+  /** Stuck: since the last tool call; done and failed: since it ended; offline: since the last heartbeat. */
   sinceMin: number | null
   added: number
   removed: number
   isSelf: boolean
   isTerminal: boolean
+  /** The desktop app's id for the session (`local_<uuid>`), from whichever source knows it. */
   hostSessionId: string | null
+  /** The app's own link to the session; null when only the id is known. */
+  link: string | null
+  /** The `hostSessionId` of the session this one sits under in the app's sidebar. */
+  parentId: string | null
+  /** A linked session's short name. */
+  name: string | null
   hasMod: boolean
   recent: string[]
   agents: { description: string; isDone: boolean }[]
@@ -127,8 +174,11 @@ export type Board = {
   settings: Settings
   /** Each project's color, as assigned once and kept in `$.store`. */
   colors: Record<string, string>
-  /** False when Claude Code's sessions files could not be read: only sessions with this mod show. */
-  hasSessionsFile: boolean
+  /**
+   * False when neither the desktop app's session list nor Claude Code's
+   * sessions files could be read: only sessions with this mod show.
+   */
+  hasSessionList: boolean
 }
 
 declare module 'claude-code' {
