@@ -4,9 +4,9 @@ Guidance for AI coding agents working on this repo.
 
 ## What this is
 
-`session-board` is a Claude Code mod (a function-hook plugin) that shows every running Claude Code session in one place: who is waiting for you, what each one is doing, how far along it is and roughly how long is left. Clicking a session jumps to it. The target is the desktop Code tab (a Pane and a status-line summary).
+`session-board` is a Claude Code mod (a function-hook plugin) that shows every running Claude Code session in one place: who is waiting for you, what each one is doing and how far its task list (or, without one, its phase) has got. It shows no percentage or time estimate, by design. Clicking a session jumps to it. The target is the desktop Code tab (a Pane, a band above the prompt, toasts and a status-line summary).
 
-Status: the design is settled; work proceeds in batches, starting with the MVP.
+Status: version 0.2.0, refreshed for Claude Code 2.1.353 and verified there on Windows. The user-facing description is in `README.md` and `README.zh-TW.md`.
 
 ## Layout
 
@@ -14,6 +14,7 @@ Status: the design is settled; work proceeds in batches, starting with the MVP.
 .claude-plugin/marketplace.json   marketplace listing (repo = marketplace)
 plugins/session-board/
   .claude-plugin/plugin.json      manifest: userConfig, types contract
+  .claude-plugin/icon.png         listing icon (1024 px square PNG)
   hooks/hooks.json                points at the hooks module
   hooks/register.tsx              the hooks module: register(on, options); every $ call lives here
   hooks/core.ts                   pure logic: file parsing, turn bookkeeping, board merge, states
@@ -37,7 +38,7 @@ What a session records about itself, and where it comes from:
 
 Who decides a row's waiting: the app's mark, the sessions file and the record all repeat the engine's state, so whichever changed last wins. A record that carries `state` is believed over a sessions file unless the file changed after it; the app's mark counts only while neither changed since the app was asked. A record without `state` (an earlier version's) falls back to the sessions file. The app's `needs_input` is wider than a wait (see the API rules), so a session whose record carries `state` follows that record alone, a dialog open now or a turn closed `blocked`; only a session without the mod, or with an earlier version's record, takes the mark as waiting.
 
-How the pane draws a section: `sectionsOf` orders a child after its parent, `groupsOf` gives each row its depth and splits the section into groups (a row at the left edge with the rows under it). A group's rows sit with no gap, groups a line apart. A row under a shown parent is indented two cells a level, two levels at most, its title led by a dim `└`; a row whose parent is elsewhere stays at the edge and names the parent on its hover line (`parentTitle`, from the app's list). Every line of a row is cut by a pure helper in `hooks/core.ts` (`placeOf`, `workingLine`, `urgentLine`, `doneLine`, `hoverLine`, `agentLines`) to the pane's cells less the row's indent. What gives way, in order: the step text or the finished row's question, then the branch (cut, then left out), then the project name; the count and the bar never. A row that needs you has its reason on a line of its own. The session the pane belongs to is never listed or counted as needing you. The bar picture draws a step per item up to five; a longer task list is one bar lit by its share.
+How the pane draws a section: `sectionsOf` orders a child after its parent, and `groupsOf` gives each row its depth and splits the section into groups. A group is a row at the left edge with the rows under it, or a header with the rows under it: a parent that has no row in the section (it is idle and off the board, or in another section) but whose title the app lists (`parentTitle`) stands as one dim line, and all its children in the section sit together under it. The header counts as a level, shows Go on hover on desktop, and reads `title · here` with no Go when the parent is the pane's own session (`isParentSelf`). A child whose parent's title is unknown stays at the left edge with no header. A group's rows sit with no gap, groups a line apart. A row under a parent or a header is indented two cells a level, two levels at most, its title led by a dim `└`. Every line of a row is cut by a pure helper in `hooks/core.ts` (`headerLine`, `placeOf`, `workingLine`, `urgentLine`, `doneLine`, `hoverLine`, `agentLines`) to the pane's cells less the row's indent. What gives way, in order: the step text or the finished row's question, then the branch (cut, then left out), then the project name; the count and the bar never. A row that needs you has its reason on a line of its own. The session the pane belongs to is never listed or counted as needing you. The bar picture draws a step per item up to five; a longer task list is one bar lit by its share.
 
 Every field added to a record after the first version is optional, and none changes the meaning of an older one: sessions on different versions read each other's records.
 
@@ -69,7 +70,7 @@ Every field added to a record after the first version is optional, and none chan
 - Outside the desktop app there is no `ccd_session_mgmt` server and the call throws. Treat a throw, `isError` and unparsable text alike as "cannot say", fall back silently, and ask less often after repeated failures.
 - An MCP tool's arguments are spread on the `tool.call` event (`e.items`, `e.advance`), and its answer's text is `ran.text`. `update_plan` sends the whole list as `items` (`{ content, status }`) or an increment with none: `{ advance: true }`, or `{ done: [1], start: 2 }` counted from 1. Its answer (`Plan updated: step 2 of 3 is in progress.`) is a check, not a source.
 - After a turn that closed with `wrap_up`, `session.state` is `idle`, not `waiting`: only the call's `ask` and `blocked` say a finished turn asks something.
-- `session.state` is raised only on a change, and again at load when busy or waiting; `$.session.info().state` reads it at any time. `waitingFor` is one of `permission prompt`, `input needed`, `dialog open`, `goal proposal`, `sandbox request`, `worker request`. Only `busy` and `idle` have been seen live.
+- `session.state` is raised only on a change, and again at load when busy or waiting; `$.session.info().state` reads it at any time. `waitingFor` is one of `permission prompt`, `input needed`, `dialog open`, `goal proposal`, `sandbox request`, `worker request`. `busy`, `idle` and `waiting` (with `input needed`, from `AskUserQuestion`) have been seen live.
 - `$.agent.list()` shows a subagent within 3 s of its start and keeps it, `completed`, after it ends. One the main loop started has no `parentId`. A subagent's run raises `turn.start`, `turn.complete` and `tool.call` with `agentId`.
 - In a test, raise `session.state` with `$.session.state({ status })` and a permission dialog with `$.classic.PermissionRequest({ tool_name })`; the test's hooks answer `agent.list` and `session.info` with `{ value }`, `session.state` with `{ status }` and `turn.complete` with `{ text }`.
 - In a test, an `mcp.call` hook sees `{ server, tool, args }` and answers `{ value: { isError, content } }`; `{ deny }` makes the plugin's call throw.
