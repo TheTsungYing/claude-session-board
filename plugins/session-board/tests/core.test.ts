@@ -40,6 +40,7 @@ import {
   statesOf,
   statusLine,
   stuckChoices,
+  tempPathOf,
   transitions,
   urgentText,
   withAgentCall,
@@ -133,8 +134,17 @@ describe('reading files', () => {
       { name: 'a.json', mtimeMs: T0 - 25 * 60 * MINUTE },
       { name: 'b.json', mtimeMs: T0 - MINUTE },
       { name: 'c.txt', mtimeMs: T0 - 25 * 60 * MINUTE },
+      // A temporary copy a crashed write left behind.
+      { name: 'd.json.tmp', mtimeMs: T0 - 25 * 60 * MINUTE },
+      { name: 'e.json.tmp', mtimeMs: T0 - MINUTE },
     ]
-    expect(staleFiles(files, T0)).toEqual(['a.json'])
+    expect(staleFiles(files, T0)).toEqual(['a.json', 'd.json.tmp'])
+  })
+
+  test('a temporary copy is never read as a record', () => {
+    const temp = tempPathOf('C:/Users/me/.claude/session-board/self.json')
+    expect(temp).toBe('C:/Users/me/.claude/session-board/self.json.tmp')
+    expect(temp.endsWith('.json')).toBe(false)
   })
 })
 

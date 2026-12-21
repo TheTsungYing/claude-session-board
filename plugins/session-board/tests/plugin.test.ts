@@ -38,6 +38,7 @@ const BAND = {
   component: 'AbovePrompt' as const,
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: false,
     maxRows: 10,
     bodyColumns: 100,
@@ -56,6 +57,9 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
   const toasts: string[] = []
   const opened: string[] = []
   const ran: string[][] = []
+  const renamed: string[] = []
+  // Set to stand for another process holding the target: renames reject with EBUSY.
+  const disk = { isBusy: false }
 
   on('session.start', async ($, e) => ({ cwd: e.cwd }))
   on('session.id', async () => ({ value: 'self' }))
@@ -94,6 +98,19 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
     const file = files.get(norm(e.path))
     return file === undefined ? { deny: `ENOENT ${e.path}` } : { value: file.text }
   })
+  on('fs.rename', async ($, e) => {
+    if (disk.isBusy) return { deny: `EBUSY ${e.to}` }
+    renamed.push(norm(e.to))
+    const file = files.get(norm(e.from))
+    if (file === undefined) return { deny: `ENOENT ${e.from}` }
+    files.delete(norm(e.from))
+    files.set(norm(e.to), file)
+    return { value: undefined }
+  })
+  on('fs.remove', async ($, e) => {
+    if (!files.delete(norm(e.path))) return { deny: `ENOENT ${e.path}` }
+    return { value: undefined }
+  })
   on('fs.exists', async ($, e) => ({ value: files.has(norm(e.path)) }))
   on('fs.list', async ($, e) => {
     const folder = `${norm(e.path ?? '.')}/`
@@ -116,7 +133,7 @@ const world = (on: On, store: Record<string, unknown> = {}) => {
       mtimeMs: T0 + files.size,
     })
 
-  return { clock, files, status, toasts, opened, ran, session }
+  return { clock, files, status, toasts, opened, ran, renamed, disk, session }
 }
 
 test('the board lists other sessions and tells when one waits', async ($, on) => {
@@ -140,20 +157,73 @@ test('the board lists other sessions and tells when one waits', async ($, on) =>
 })
 
 test('this session writes its turn to its own file', async ($, on) => {
-  const { files } = world(on)
+  const { clock, files } = world(on)
   await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
   await $.turn.start({ turnId: 't1', text: 'Fix the rounding' })
+  await clock.settle()
 
   const written = JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as { turn?: { text: string } }
   expect(written.turn?.text).toBe('Fix the rounding')
 })
 
+test('the record is written beside its file and renamed over it', async ($, on) => {
+  const { clock, files, renamed } = world(on)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Fix the rounding' })
+  await clock.settle()
+
+  expect(renamed).toContain(`${BOARD}/self.json`)
+  expect(files.has(`${BOARD}/self.json.tmp`)).toBe(false)
+})
+
+test('a record that cannot be renamed into place is written in place', async ($, on) => {
+  const { clock, disk, files } = world(on)
+  // Another session reading the record holds it.
+  disk.isBusy = true
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Fix the rounding' })
+  await clock.settle()
+
+  const written = JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as { turn?: { text: string } }
+  expect(written.turn?.text).toBe('Fix the rounding')
+  expect(files.has(`${BOARD}/self.json.tmp`)).toBe(false)
+})
+
+test("a subagent's turn leaves the main turn as it was", async ($, on) => {
+  const { clock, files } = world(on)
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await $.turn.start({ turnId: 't1', text: 'Fix the rounding' })
+  await $.turn.start({ turnId: 'sub-1', text: 'Find the rounding code', agentId: 'a1' })
+  await clock.settle()
+
+  const written = JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as { turn?: { id: string; text: string } }
+  expect(written.turn?.id).toBe('t1')
+  expect(written.turn?.text).toBe('Fix the rounding')
+})
+
+test('stale files go with $.fs.remove, the live record stays', async ($, on) => {
+  const { clock, files, ran } = world(on)
+  const old = T0 - 25 * 60 * 60 * SECOND
+  files.set(`${BOARD}/gone.json`, { text: '{}', mtimeMs: old })
+  files.set(`${BOARD}/crashed.json.tmp`, { text: '{}', mtimeMs: old })
+  files.set(`${BOARD}/fresh.json`, { text: '{}', mtimeMs: T0 })
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  expect(files.has(`${BOARD}/gone.json`)).toBe(false)
+  expect(files.has(`${BOARD}/crashed.json.tmp`)).toBe(false)
+  expect(files.has(`${BOARD}/fresh.json`)).toBe(true)
+  expect(files.has(`${BOARD}/self.json`)).toBe(true)
+  expect(ran.some(argv => argv.includes('del') || argv.includes('rm'))).toBe(false)
+})
+
 test('a background agent counts as done once its task notice arrives', async ($, on) => {
-  const { files } = world(on)
+  const { clock, files } = world(on)
   on('tool.call', async () => ({ result: { agentId: 'a98cc228365278041' } }) as never)
   await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
   await $.turn.start({ turnId: 't1', text: 'Review the order flow' })
   await $.tool.call({ tool: 'Agent', description: 'Review the backend', prompt: 'x' } as never)
+  await clock.settle()
 
   const agents = () =>
     (JSON.parse(files.get(`${BOARD}/self.json`)?.text ?? '{}') as { turn?: { agents: { isDone: boolean }[] } }).turn
@@ -163,6 +233,8 @@ test('a background agent counts as done once its task notice arrives', async ($,
   const notice = '<task-notification>\n<task-id>a98cc228365278041</task-id>\n<status>completed</status>\n</task-notification>'
   // The notice wakes the session: a turn that carries the last one on.
   await $.turn.start({ turnId: 't2', text: notice })
+  // The record is written behind the hook; let that write land.
+  await clock.settle()
   expect(agents()?.map(a => a.isDone)).toEqual([true])
 })
 

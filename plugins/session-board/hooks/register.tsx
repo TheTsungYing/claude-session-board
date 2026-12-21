@@ -52,6 +52,7 @@ import {
   statesOf,
   statusLine,
   stuckChoices,
+  tempPathOf,
   textWidth,
   transitions,
   urgentText,
@@ -71,7 +72,12 @@ const board = atom({ plugin: 'session-board', key: 'board' } as const, EMPTY_BOA
 const doneOpen = atom({ plugin: 'session-board', key: 'doneOpen' } as const, false)
 const settingsOpen = atom({ plugin: 'session-board', key: 'settingsOpen' } as const, false)
 
-/** The pane's id, and the command that opens it. */
+/**
+ * The pane's id, and the command that opens it. The command's registrations
+ * and its `command.run` matcher spell the name as a literal, which is how
+ * `claude plugin validate` tells a hook that answers its own command from one
+ * that gates another's; keep them equal to `COMMAND`.
+ */
 const PANE = 'session-board'
 const COMMAND = 'board'
 
@@ -148,7 +154,7 @@ export const register: Register = (on, options) => {
     }
     await loadSettings()
 
-    await $.command.register({ name: COMMAND, description: strings.commandDescription })
+    await $.command.register({ name: 'board', description: strings.commandDescription })
 
     const git = async (args: string[]): Promise<string | null> => {
       try {
@@ -156,6 +162,26 @@ export const register: Register = (on, options) => {
         return ran.exitCode === 0 ? ran.stdout.trim() : null
       } catch {
         return null
+      }
+    }
+
+    // Written to a sibling first and renamed over the file, so a reader never
+    // finds it half written. Where that fails (a reader holding the file:
+    // EBUSY) it is written in place, so the content is never lost.
+    const writeFile = async (path: string, text: string) => {
+      const temp = tempPathOf(path)
+      try {
+        await $.fs.write(temp, text)
+        await $.fs.rename(temp, path)
+        return
+      } catch {
+        // Falls through to the plain write.
+      }
+      await $.fs.write(path, text)
+      try {
+        await $.fs.remove(temp)
+      } catch {
+        // Not written, or already gone; the stale-file sweep takes any left.
       }
     }
 
@@ -172,7 +198,7 @@ export const register: Register = (on, options) => {
         do {
           isPending = false
           const r = record
-          if (r !== null) await $.fs.write(joinPath(dir, `${r.sessionId}.json`), JSON.stringify(r))
+          if (r !== null) await writeFile(joinPath(dir, `${r.sessionId}.json`), JSON.stringify(r))
         } while (isPending)
       } catch {
         // The next change or heartbeat writes again.
@@ -339,7 +365,7 @@ export const register: Register = (on, options) => {
     }
 
     dismiss = async () => {
-      await $.fs.write(joinPath(dir, DISMISSED_FILE), JSON.stringify({ at: await $.clock.now() }))
+      await writeFile(joinPath(dir, DISMISSED_FILE), JSON.stringify({ at: await $.clock.now() }))
       await poll?.()
     }
 
@@ -361,7 +387,7 @@ export const register: Register = (on, options) => {
       await $.store.set(STORE_SETTINGS, picked)
       await loadSettings()
       if (settings.language !== wasLanguage) {
-        await $.command.register({ name: COMMAND, description: strings.commandDescription })
+        await $.command.register({ name: 'board', description: strings.commandDescription })
         if ((await $.ui.panes()).some(p => p.id === PANE)) await $.ui.open({ id: PANE, title: strings.paneTitle })
       }
       await poll?.()
@@ -395,19 +421,23 @@ export const register: Register = (on, options) => {
         await $.ui.open({ id: PANE, title: strings.paneTitle })
       }
 
-      // Records older than a day: their sessions are long gone. `$.fs` cannot delete.
+      // Records older than a day, and temporary copies a crashed write left:
+      // their sessions are long gone. Each file that will not go is left for
+      // the next session start.
+      let old: string[] = []
       try {
-        const old = staleFiles(await $.fs.list(dir), await $.clock.now())
+        old = staleFiles(await $.fs.list(dir), await $.clock.now())
           .filter(name => name !== `${record?.sessionId}.json`)
           .map(name => joinPath(dir, name))
-        if (old.length > 0) {
-          await $.process.run(
-            isWindows ? ['cmd', '/c', 'del', '/q', ...old.map(p => p.replaceAll('/', '\\'))] : ['rm', '-f', ...old],
-            { timeoutMs: 10_000 },
-          )
-        }
       } catch {
-        // Left for the next session start.
+        old = []
+      }
+      for (const path of old) {
+        try {
+          await $.fs.remove(path)
+        } catch {
+          // Held by another process, or already removed.
+        }
       }
     }
     quietly(settle())
@@ -423,7 +453,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: COMMAND }, async ($, e) => {
+  on('command.run', { command: 'board' }, async ($, e) => {
     const asked = parseBoardArgs(e.args, settings.language)
 
     if (asked.kind === 'unknown') return { text: strings.usage(COMMAND) }
@@ -439,7 +469,9 @@ export const register: Register = (on, options) => {
     return opened.isPlaced ? {} : { text: strings.paneUnplaced(opened.reason) }
   })
 
+  // A subagent's run raises turn.start too: only the main loop starts the record's turn.
   on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
     await syncId?.()
     const at = await $.clock.now()
     change(r => ({ ...r, waiting: null, turn: startTurn(r.turn, e.turnId, e.text, at) }))
@@ -449,6 +481,10 @@ export const register: Register = (on, options) => {
 
     return next(e)
   })
+
+  // The hooks below only keep this session's record. Each `.catch` lets what
+  // they wrap go on when that bookkeeping fails: it runs the hooks beneath
+  // where the hook had not reached `next`, and replays their answer where it had.
 
   // A background agent's end reaches the main loop as a task notice folded
   // into the conversation, while it runs or as the prompt of a new turn.
@@ -462,7 +498,7 @@ export const register: Register = (on, options) => {
     }
 
     return appended
-  })
+  }).catch(($, e, next) => next(e))
 
   on('turn.complete', async ($, e, next) => {
     const at = await $.clock.now()
@@ -487,7 +523,7 @@ export const register: Register = (on, options) => {
     quietly(poll?.())
 
     return next(e)
-  })
+  }).catch(($, e, next) => next(e))
 
   on('tool.call', async ($, e, next) => {
     const isMain = e.agentId === undefined
@@ -523,7 +559,7 @@ export const register: Register = (on, options) => {
     if (isMain && record?.waiting != null) change(r => ({ ...r, waiting: null }))
 
     return ran
-  })
+  }).catch(($, e, next) => next(e))
 
   // The band above the prompt: the other sessions that need you, as much as
   // the settings ask for, folded above whatever another plugin draws there.

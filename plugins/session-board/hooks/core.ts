@@ -39,6 +39,14 @@ export const LANGUAGES: readonly Language[] = ['en', 'zh-TW']
 
 /** The file in the board folder that holds when × was last pressed. */
 export const DISMISSED_FILE = '_dismissed.json'
+/**
+ * Appended to a board file's name for the copy written before it is renamed
+ * over the file. Not ending in `.json`, it is never read as a record.
+ */
+export const TEMP_SUFFIX = '.tmp'
+
+/** The temporary sibling a board file is written to before the rename. */
+export const tempPathOf = (path: string): string => `${path}${TEMP_SUFFIX}`
 
 // ---- Settings
 
@@ -692,9 +700,19 @@ export const transitions = (before: ReadonlyMap<string, RowState> | null, rows: 
 export const statesOf = (rows: readonly BoardRow[]): Map<string, RowState> =>
   new Map(rows.map(r => [r.sessionId, r.state]))
 
-/** The board folder's files to delete: older than a day, by mtime. */
+/**
+ * The board folder's files to delete: records, and temporary copies a crashed
+ * write left behind, older than a day by mtime.
+ */
 export const staleFiles = (entries: readonly { name: string; mtimeMs: number }[], now: number): string[] =>
-  entries.filter(e => e.name.endsWith('.json') && e.mtimeMs > 0 && now - e.mtimeMs > STALE_FILE_MS).map(e => e.name)
+  entries
+    .filter(
+      e =>
+        (e.name.endsWith('.json') || e.name.endsWith(`.json${TEMP_SUFFIX}`)) &&
+        e.mtimeMs > 0 &&
+        now - e.mtimeMs > STALE_FILE_MS,
+    )
+    .map(e => e.name)
 
 // ---- Words
 
