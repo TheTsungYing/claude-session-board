@@ -42,6 +42,7 @@ import {
   fit,
   fitParts,
   groupsOf,
+  headerLine,
   hoverLine,
   isReportTool,
   isSharedFresh,
@@ -81,7 +82,6 @@ import {
   transitions,
   unlistedEntries,
   unreadCount,
-  unseenParent,
   urgentLine,
   urgentText,
   waitingText,
@@ -96,7 +96,7 @@ import {
   workingLine,
   wrapOf,
 } from './core'
-import type { ListedAgent, Placed, Tags } from './core'
+import type { Group, ListedAgent, Placed, Tags } from './core'
 import { LANGUAGE_NAMES, STRINGS } from './i18n'
 
 const EMPTY_BOARD: Board = { rows: [], settings: readConfig({}), colors: {}, hasSessionList: true }
@@ -162,7 +162,7 @@ export const register: Register = (on, options) => {
   let syncId: (() => Promise<void>) | null = null
   let refreshBranch: (() => Promise<void>) | null = null
   let dismiss: (() => Promise<void>) | null = null
-  let jumpTo: ((row: BoardRow) => Promise<void>) | null = null
+  let jumpTo: ((to: Pick<BoardRow, 'link' | 'hostSessionId'>) => Promise<void>) | null = null
   let changeSetting: ((field: keyof Settings, value: string) => Promise<Settings | null>) | null = null
 
   // A board written before settings existed (an older copy, or state kept over a reload) has none.
@@ -527,9 +527,9 @@ export const register: Register = (on, options) => {
       await poll?.()
     }
 
-    jumpTo = async row => {
+    jumpTo = async to => {
       // The app's own link where it gave one; else the same link built from the id.
-      const url = row.link ?? `claude://claude.ai/epitaxy/${row.hostSessionId}`
+      const url = to.link ?? `claude://claude.ai/epitaxy/${to.hostSessionId}`
       try {
         await $.process.run(isWindows ? ['explorer.exe', url] : ['open', url], { timeoutMs: 10_000 })
       } catch {
@@ -922,12 +922,11 @@ export const register: Register = (on, options) => {
     const leftOf = (indent: number) => Math.max(0, indent - INDENT_CELLS)
     const restOf = (indent: number) => Math.min(indent, INDENT_CELLS)
 
-    // Shown while the pointer is on the row (desktop): the steps, then branch,
-    // lines changed and the session it sits under when that one is not drawn above it.
+    // Shown while the pointer is on the row (desktop): the steps, then branch and lines changed.
     const hover = (placed: Placed, room: number) => {
       if (!isDesktop) return null
       const { row } = placed
-      const line = hoverLine(row, s, room, unseenParent(placed))
+      const line = hoverLine(row, s, room)
       if (line === null) return null
       return (
         <Box display="none" hover={{ display: 'flex' }} flexDirection="row">
@@ -1042,14 +1041,43 @@ export const register: Register = (on, options) => {
       )
     }
 
+    // The line that stands for a parent with no row in the section: its
+    // title, quiet, and on desktop Go while the pointer is on it. The pane's
+    // own session needs no Go.
+    const header = (group: Group, id: string) => {
+      const head = group.header
+      if (head === null) return null
+      const go = isDesktop && !head.isSelf
+      return (
+        <Box key={`head-${id}`} flexDirection="row" alignItems="center">
+          <Text dimColor>{headerLine(head, s, cols, go ? BUTTON_CELLS : 0)}</Text>
+          <Box flexGrow={1} />
+          {go ? (
+            <Box display="none" hover={{ display: 'flex' }}>
+              <Button
+                key={`head-go-${id}`}
+                plain
+                label={s.go}
+                onPress={() => quietly(jumpTo?.({ link: null, hostSessionId: head.parentId }))}
+              />
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+
     // A section's rows: a session and those under it close together as one
     // group, the section's own gap between the groups.
     const groups = (rows: readonly BoardRow[], draw: (placed: Placed) => RenderElement) =>
-      groupsOf(rows).map(group => (
-        <Box key={`group-${group[0]?.row.sessionId ?? ''}`} flexDirection="column">
-          {group.map(draw)}
-        </Box>
-      ))
+      groupsOf(rows).map(group => {
+        const id = group.rows[0]?.row.sessionId ?? ''
+        return (
+          <Box key={`group-${id}`} flexDirection="column">
+            {header(group, id)}
+            {group.rows.map(draw)}
+          </Box>
+        )
+      })
 
     const onOff = [
       { value: 'on', label: s.on },

@@ -46,8 +46,6 @@ export type Strings = {
   /** Running less than a minute. */
   justStarted: string
   took: (duration: string) => string
-  /** On hover: the session this one sits under, when that one is not drawn above it. */
-  under: (title: string) => string
   toastWaiting: (title: string, reason: string) => string
   toastDone: (title: string) => string
   toastFailed: (title: string) => string
@@ -118,7 +116,6 @@ const en: Strings = {
   justNow: 'just now',
   justStarted: 'just started',
   took: duration => `took ${duration}`,
-  under: title => `under ${title}`,
   toastWaiting: (title, reason) => `“${title}” ${reason}`,
   toastDone: title => `“${title}” finished`,
   toastFailed: title => `“${title}” stopped on an error`,
@@ -183,7 +180,6 @@ const zhTW: Strings = {
   justNow: '剛剛',
   justStarted: '剛開始',
   took: duration => `用時 ${duration}`,
-  under: title => `上層：${title}`,
   toastWaiting: (title, reason) => `「${title}」${reason}`,
   toastDone: title => `「${title}」完成了`,
   toastFailed: title => `「${title}」執行失敗`,

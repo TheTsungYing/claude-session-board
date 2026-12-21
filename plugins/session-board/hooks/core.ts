@@ -1085,6 +1085,7 @@ const toRow = (
     parentId: app?.parentId ?? null,
     // The app lists sessions that are not on the board too: an idle parent still has a title.
     parentTitle: input.app?.find(one => one.sessionId === app?.parentId)?.title ?? null,
+    isParentSelf: app?.parentId != null && app.parentId === input.selfAppId,
     name: app?.name ?? null,
     hasMod: record !== null,
     recent: turn?.recent.map(r => r.label).reverse() ?? [],
@@ -1523,22 +1524,19 @@ const fitList = (parts: readonly string[], cols: number, shrink: number): string
   })
 }
 
-/** Cells the hover line gives the title of a parent that is not shown, and a branch, at most. */
-export const PARENT_CELLS = 24
+/** Cells the hover line gives a branch at most. */
 export const HOVER_BRANCH_CELLS = 24
 
 /**
  * What shows when the pointer is on a row: branch, how long a finished turn
- * took, lines changed, the session it sits under when that one is not drawn
- * above it (`parent`, its title), and last (the line is cut there) how a
- * finished turn summed itself up.
+ * took, lines changed, and last (the line is cut there) how a finished turn
+ * summed itself up.
  */
-export const hoverText = (row: BoardRow, s: Strings, parent: string | null = null): string | null => {
+export const hoverText = (row: BoardRow, s: Strings): string | null => {
   const parts = [
     ...(row.branch === null ? [] : [fit(row.branch, HOVER_BRANCH_CELLS)]),
     ...(row.state === 'done' && row.elapsedMin !== null ? [s.took(s.minutes(row.elapsedMin))] : []),
     ...(row.added > 0 || row.removed > 0 ? [`+${row.added} −${row.removed}`] : []),
-    ...(parent === null || parent === '' ? [] : [s.under(fit(parent, PARENT_CELLS))]),
     ...(row.state === 'done' && row.recap !== null ? [row.recap] : []),
   ]
   return parts.length === 0 ? null : parts.join(' · ')
@@ -1717,38 +1715,77 @@ export const GUIDE = '└'
 export type Placed = { row: BoardRow; depth: number; indent: number }
 
 /**
+ * Whether a row's parent is known by title though no row of the section is
+ * that parent: it is idle and off the board, or in another section. Such a
+ * row is drawn under a header line that names the parent.
+ */
+const isHeaded = (row: BoardRow, shown: ReadonlySet<string>): boolean =>
+  row.parentId !== null && row.parentId !== row.hostSessionId && !shown.has(row.parentId) && (row.parentTitle ?? '') !== ''
+
+/**
  * A section's rows, in `nestRows` order, with their depth: one more than the
  * session a row sits under, where that session is drawn above it in the same
- * section, else none. The indent stops growing at MAX_INDENT_LEVELS.
+ * section; one under a header that stands for a parent not in the section;
+ * else none. The indent stops growing at MAX_INDENT_LEVELS.
  */
 export const placeRows = (rows: readonly BoardRow[]): Placed[] => {
+  const shown = new Set(rows.flatMap(r => (r.hostSessionId === null ? [] : [r.hostSessionId])))
   const depthOf = new Map<string, number>()
   return rows.map(row => {
     const above = row.parentId === null || row.parentId === row.hostSessionId ? undefined : depthOf.get(row.parentId)
-    const depth = above === undefined ? 0 : above + 1
+    const depth = above !== undefined ? above + 1 : isHeaded(row, shown) ? 1 : 0
     if (row.hostSessionId !== null) depthOf.set(row.hostSessionId, depth)
     return { row, depth, indent: Math.min(depth, MAX_INDENT_LEVELS) * INDENT_CELLS }
   })
 }
 
-/** A section's rows in groups: each row at the left edge with the rows under it. */
-export const groupsOf = (rows: readonly BoardRow[]): Placed[][] => {
-  const groups: Placed[][] = []
+/**
+ * The line that stands for a parent with no row in the section: its id in
+ * the app, its title, and whether it is the session the pane belongs to.
+ */
+export type Header = { parentId: string; title: string; isSelf: boolean }
+
+/** Rows drawn together: a header and the rows under it, or a row at the left edge and the rows under it. */
+export type Group = { header: Header | null; rows: Placed[] }
+
+/**
+ * A section's rows in groups. A row at the left edge opens a group and the
+ * rows under it follow. Rows whose parent has no row in the section but a
+ * known title share one group under a header for that parent, placed where
+ * the first of them stood, each followed by the rows under it.
+ */
+export const groupsOf = (rows: readonly BoardRow[]): Group[] => {
+  const shown = new Set(rows.flatMap(r => (r.hostSessionId === null ? [] : [r.hostSessionId])))
+  const groups: Group[] = []
+  const headed = new Map<string, Group>()
+  let current: Group | undefined
   for (const placed of placeRows(rows)) {
-    const last = groups.at(-1)
-    if (placed.depth === 0 || last === undefined) groups.push([placed])
-    else last.push(placed)
+    const { row, depth } = placed
+    if (depth === 1 && row.parentId !== null && isHeaded(row, shown)) {
+      current = headed.get(row.parentId)
+      if (current === undefined) {
+        current = { header: { parentId: row.parentId, title: row.parentTitle ?? '', isSelf: row.isParentSelf === true }, rows: [] }
+        headed.set(row.parentId, current)
+        groups.push(current)
+      }
+    } else if (depth === 0 || current === undefined) {
+      current = { header: null, rows: [] }
+      groups.push(current)
+    }
+    current.rows.push(placed)
   }
   return groups
 }
 
 /**
- * The title of the session a row sits under, when that session is not drawn
- * above it (it is in another section, or not on the board); null when it is,
- * when the row sits under none, or when the app did not list it.
+ * A header's line, cut to `cols` less the cells a control beside it takes:
+ * the parent's title, and where it is the pane's own session the mark that
+ * says so, which is kept whole.
  */
-export const unseenParent = ({ row, depth }: Placed): string | null =>
-  depth > 0 || row.parentId === null || row.parentId === row.hostSessionId ? null : (row.parentTitle ?? null)
+export const headerLine = (header: Header, s: Strings, cols: number, controlCells = 0): string => {
+  const mark = header.isSelf ? ` · ${s.here}` : ''
+  return `${fit(header.title, Math.max(0, cols - controlCells - textWidth(mark)))}${mark}`
+}
 
 const SEP = ' · '
 /** Cells a project name keeps at the least, and a branch before it is left out. */
@@ -1843,8 +1880,8 @@ export const doneLine = (row: BoardRow, tags: Tags, cols: number): { place: stri
  */
 export type HoverLine = { hasSteps: boolean; text: string }
 
-export const hoverLine = (row: BoardRow, s: Strings, cols: number, parent: string | null = null): HoverLine | null => {
-  const text = hoverText(row, s, parent)
+export const hoverLine = (row: BoardRow, s: Strings, cols: number): HoverLine | null => {
+  const text = hoverText(row, s)
   const stepsWidth = textWidth(PHASES.map(p => s.steps[p]).join(' › '))
   const hasSteps = row.phase !== null && row.state !== 'done' && row.planTotal === 0 && stepsWidth <= cols
   if (text === null) return hasSteps ? { hasSteps, text: '' } : null

@@ -969,13 +969,13 @@ test('a child session is drawn indented under its parent, the right edge left wh
   await ui.unmount()
 })
 
-test('finished and working children nest too, and a child apart from its parent names it on hover', async ($, on) => {
-  const { clock, app } = world(on)
+test('finished and working children nest too, and a parent with no row in the section stands as a header', async ($, on) => {
+  const { clock, app, ran } = world(on)
   app.self = SELF
   app.list = [
     listed('p', { title: 'Plan the refresh', state: 'unread' }),
     listed('c', { title: 'Batch one', state: 'unread', nestedUnder: 'local_p' }),
-    // Working while its parent is finished: at the left edge of its own section.
+    // Working while its parent is finished: under a header for it in its own section.
     listed('w', { title: 'Batch two', state: 'working', nestedUnder: 'local_p' }),
     listed('x', { title: 'Batch two tests', state: 'working', nestedUnder: 'local_w' }),
     // Its parent is idle, so not on the board, but the app lists it.
@@ -995,9 +995,25 @@ test('finished and working children nest too, and a child apart from its parent 
   }
   expect(await left('done-local_p')).toEqual([0, 0])
   expect(await left('done-local_c')).toEqual([0, INDENT_CELLS])
-  expect(await left('card-local_w')).toEqual([0, 0])
-  expect(await left('card-local_x')).toEqual([0, INDENT_CELLS])
-  expect(await left('card-local_y')).toEqual([0, 0])
+  // A header counts as a level.
+  expect(await left('card-local_w')).toEqual([0, INDENT_CELLS])
+  expect(await left('card-local_x')).toEqual([INDENT_CELLS, INDENT_CELLS])
+  expect(await left('card-local_y')).toEqual([0, INDENT_CELLS])
+  expect(await left('card-local_z')).toEqual([0, 0])
+
+  // The header: the parent's title alone, dim, then room, then Go for the pointer; its rows after it.
+  const group = (await ui.find({ key: 'group-local_w' })) as Drawn | undefined
+  expect(childrenOf(group).map(c => c.key)).toEqual(['head-local_w', 'card-local_w', 'card-local_x'])
+  const [name, room, go] = childrenOf(childrenOf(group)[0])
+  expect([name?.type, name?.text, name?.props.dimColor, name?.props.bold]).toEqual(['Text', 'Plan the refresh', true, undefined])
+  expect(room?.props.flexGrow).toBe(1)
+  expect([go?.props.display, go?.hover, go?.text]).toEqual(['none', { display: 'flex' }, 'Go'])
+  expect((await ui.find({ key: 'head-local_y' }))?.text).toBe('Tidy the docsGo')
+  // Shown in its own section, or unknown: no header.
+  expect(await ui.find({ key: 'head-local_c' })).toBe(undefined)
+  expect(await ui.find({ key: 'head-local_z' })).toBe(undefined)
+  await ui.press({ key: 'head-go-local_y' })
+  expect(ran.at(-1)).toEqual(['explorer.exe', 'claude://claude.ai/epitaxy/local_idle'])
 
   // The finished row keeps its time at the right edge under the indent.
   const done = linesOf((await ui.find({ key: 'done-local_c' })) as Drawn | undefined).first
@@ -1008,9 +1024,9 @@ test('finished and working children nest too, and a child apart from its parent 
     const rest = childrenOf(linesOf((await ui.find({ key })) as Drawn | undefined).rest)
     return rest.filter(c => c.props.display === 'none').map(c => c.text)
   }
-  expect(await hoverOf('card-local_w')).toEqual(['under Plan the refresh'])
-  expect(await hoverOf('card-local_y')).toEqual(['under Tidy the docs'])
-  // Drawn under its parent: the indent says it. Parent unknown: nothing to say.
+  // The header names the parent: the hover line does not repeat it.
+  expect(await hoverOf('card-local_w')).toEqual([])
+  expect(await hoverOf('card-local_y')).toEqual([])
   expect(await hoverOf('card-local_x')).toEqual([])
   expect(await hoverOf('card-local_z')).toEqual([])
   expect(await hoverOf('done-local_c')).toEqual([])
@@ -1118,4 +1134,32 @@ test('the detailed band cuts each line to its cells, whatever order the board ne
     }
     await ui.unmount()
   }
+})
+
+test("the pane's own idle session heads the sessions it started, on the terminal as plain text", async ($, on) => {
+  const { clock, app } = world(on)
+  app.self = { ...SELF, title: 'Orchestrate the refresh' }
+  app.list = [
+    listed('a', { title: 'Batch one', state: 'working', startedBy: 'local_self' }),
+    listed('b', { title: 'Batch two', state: 'working', startedBy: 'local_self' }),
+    listed('o', { title: 'Another', state: 'working' }),
+  ]
+  await $.session.start({ cwd: 'D:/Code/erp', surface: 'desktop', isInteractive: true })
+  await clock.advance(5 * SECOND)
+
+  const ui = await $.ui.mount(paneAt(55))
+  const group = (await ui.find({ key: 'group-local_a' })) as Drawn | undefined
+  expect(childrenOf(group).map(c => c.key)).toEqual(['head-local_a', 'card-local_a', 'card-local_b'])
+  // This session is where the pointer already is: no Go.
+  expect(childrenOf(childrenOf(group)[0]).map(c => c.text)).toEqual(['Orchestrate the refresh · here', ''])
+  expect(await ui.find({ key: 'head-go-local_a' })).toBe(undefined)
+  expect(childrenOf((await ui.find({ key: 'group-local_o' })) as Drawn | undefined).map(c => c.key)).toEqual(['card-local_o'])
+  await ui.unmount()
+
+  app.list = [listed('p', { title: 'Plan', state: 'idle' }), listed('c', { title: 'Batch', state: 'working', nestedUnder: 'local_p' })]
+  await clock.advance(ASK)
+  const terminal = await $.ui.mount({ ...paneAt(55), surface: 'terminal' as const })
+  expect((await terminal.find({ key: 'head-local_c' }))?.text).toBe('Plan')
+  expect(await terminal.find({ key: 'head-go-local_c' })).toBe(undefined)
+  await terminal.unmount()
 })

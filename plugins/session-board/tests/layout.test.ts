@@ -1,19 +1,19 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import type { AppSession, BoardRow, Language } from '../types'
-import type { Tags } from '../hooks/core'
+import type { Group, Tags } from '../hooks/core'
 import {
   AGENT_LINES,
   BAR_CELLS,
   INDENT_CELLS,
   MAX_INDENT_LEVELS,
   MINUTE,
-  PARENT_CELLS,
   agentLines,
   barSvg,
   buildBoard,
   doneLine,
   groupsOf,
+  headerLine,
   hoverLine,
   hoverText,
   placeOf,
@@ -21,7 +21,6 @@ import {
   sectionsOf,
   statusLine,
   textWidth,
-  unseenParent,
   urgentLine,
   urgentText,
   workingLine,
@@ -46,11 +45,11 @@ const app = (id: string, over: Partial<AppSession> = {}): AppSession => ({
 })
 
 /** The board the app's list alone gives. */
-const boardOf = (apps: AppSession[]): BoardRow[] =>
+const boardOf = (apps: AppSession[], selfAppId: string | null = null): BoardRow[] =>
   buildBoard({
     app: apps,
     appAt: T0,
-    selfAppId: null,
+    selfAppId,
     sessions: null,
     records: [],
     alive: null,
@@ -62,6 +61,9 @@ const boardOf = (apps: AppSession[]): BoardRow[] =>
 
 /** Title, depth and indent of each row of a section, as drawn. */
 const placedOf = (rows: readonly BoardRow[]) => placeRows(rows).map(p => [p.row.title, p.depth, p.indent])
+
+/** A section's groups as drawn: the header's title, or null, then each row's title and depth. */
+const drawnOf = (groups: Group[]) => groups.map(g => [g.header?.title ?? null, ...g.rows.map(p => `${p.depth} ${p.row.title}`)])
 
 /** A running row to cut lines of. */
 const working = (over: Partial<BoardRow> = {}): BoardRow => {
@@ -111,41 +113,6 @@ describe('nesting', () => {
     ])
   })
 
-  test('a child whose parent is in another section stays at the left edge and knows its title', () => {
-    const rows = boardOf([
-      app('p', { title: 'Waiting parent', state: 'needs_input' }),
-      app('c', { title: 'Child', parentId: 'local_p' }),
-      app('g', { title: 'Grandchild', parentId: 'local_c' }),
-    ])
-    const placed = placeRows(sectionsOf(rows).working)
-    expect(placed.map(p => [p.row.title, p.depth, unseenParent(p)])).toEqual([
-      ['Child', 0, 'Waiting parent'],
-      // Its own parent is drawn above it: nothing to name.
-      ['Grandchild', 1, null],
-    ])
-  })
-
-  test('a parent that is not on the board is named when the app lists it, else not', () => {
-    const rows = boardOf([
-      app('idle', { title: 'Idle parent', state: 'idle' }),
-      app('c1', { title: 'Has a listed parent', parentId: 'local_idle' }),
-      app('c2', { title: 'Has an unknown parent', parentId: 'local_gone' }),
-      app('c3', { title: 'Has none' }),
-    ])
-    expect(rows.map(r => r.title)).not.toContain('Idle parent')
-    expect(placeRows(sectionsOf(rows).working).map(p => [p.row.title, p.depth, unseenParent(p)])).toEqual([
-      ['Has a listed parent', 0, 'Idle parent'],
-      ['Has an unknown parent', 0, null],
-      ['Has none', 0, null],
-    ])
-  })
-
-  test('a row drawn from state an earlier version left names no parent', () => {
-    const [row] = boardOf([app('idle', { state: 'idle' }), app('c', { parentId: 'local_idle' })])
-    const { parentTitle: _, ...old } = row ?? ({} as BoardRow)
-    expect(placeRows([old as BoardRow]).map(unseenParent)).toEqual([null])
-  })
-
   test('a session and the rows under it make one group', () => {
     const rows = boardOf([
       app('p', { title: 'Parent' }),
@@ -154,12 +121,12 @@ describe('nesting', () => {
       app('g', { title: 'Grandchild', parentId: 'local_c1' }),
       app('o', { title: 'Other' }),
     ])
-    expect(groupsOf(sectionsOf(rows).working).map(group => group.map(p => p.row.title))).toEqual([
-      ['Other'],
-      ['Parent', 'Child one', 'Grandchild', 'Child two'],
+    expect(drawnOf(groupsOf(sectionsOf(rows).working))).toEqual([
+      [null, '0 Other'],
+      [null, '0 Parent', '1 Child one', '2 Grandchild', '1 Child two'],
     ])
     // A board with no nesting: every row its own group, as before.
-    expect(groupsOf(boardOf([app('a'), app('b')])).map(group => group.length)).toEqual([1, 1])
+    expect(drawnOf(groupsOf(boardOf([app('a'), app('b')])))).toEqual([[null, '0 a'], [null, '0 b']])
   })
 
   test('two rows that name each other are drawn once each', () => {
@@ -395,7 +362,7 @@ describe('the other lines', () => {
     expect(urgentLine(asked, STRINGS['zh-TW'], tags, 20).reason).toBe('要照建議把匯出按鈕…')
   })
 
-  test('the hover line fits with a recap and the parent it names', () => {
+  test('the hover line fits with a recap', () => {
     const recaps = ['The export is in and its tests pass.', '匯出功能已完成，測試全部通過。']
     for (const language of LANGUAGES) {
       const s = STRINGS[language]
@@ -403,25 +370,15 @@ describe('the other lines', () => {
         for (const indent of INDENTS) {
           for (const recap of recaps) {
             const row = working({ state: 'done', branch: 'feat-invoice', elapsedMin: 12, added: 120, removed: 34, recap })
-            const line = hoverLine(row, s, cols - indent, 'Refresh the session board for 2.1.353')
+            const line = hoverLine(row, s, cols - indent)
             expect(line?.hasSteps).toBe(false)
             expect(textWidth(line?.text ?? '') <= cols - indent).toBe(true)
           }
         }
       }
     }
-  })
-
-  test('the hover line names an unseen parent before the recap, its title cut short', () => {
     const row = working({ state: 'done', branch: 'main', elapsedMin: 3, recap: 'Done.' })
-    expect(hoverText(row, STRINGS.en, 'Plan the refresh')).toBe('main · took 3m · under Plan the refresh · Done.')
-    expect(hoverText(row, STRINGS['zh-TW'], '規劃翻新')).toBe('main · 用時 3 分 · 上層：規劃翻新 · Done.')
     expect(hoverText(row, STRINGS.en)).toBe('main · took 3m · Done.')
-    const long = hoverText(working(), STRINGS.en, 'Refresh the session board for Claude Code 2.1.353')
-    expect(long).toBe('under Refresh the session boa…')
-    expect(textWidth(long ?? '') - textWidth('under ')).toBe(PARENT_CELLS)
-    // A row with nothing else to say still names it.
-    expect(hoverLine(working({ phase: null }), STRINGS.en, 53, 'Plan the refresh')).toEqual({ hasSteps: false, text: 'under Plan the refresh' })
     expect(hoverLine(working({ phase: null }), STRINGS.en, 53)).toBe(null)
   })
 
@@ -534,5 +491,120 @@ describe('the bar picture', () => {
     expect(rects(working({ planAt: 29, planTotal: 30 }))[1]).toEqual([0, 36, '#EF9F27'])
     expect(rects(working({ planAt: 30, planTotal: 30 }))[1]).toEqual([0, 40, '#EF9F27'])
     expect(rects(working({ planAt: 0, planTotal: 8 }))).toEqual([[0, 40, '#8F8B8340']])
+  })
+})
+
+describe('a parent with no row in the section', () => {
+  test('stands as a header over its children, which sit together one level in', () => {
+    const rows = boardOf([
+      app('idle', { title: 'Plan the refresh', state: 'idle' }),
+      // Between the two siblings by title, and unrelated.
+      app('m', { title: 'Middle' }),
+      app('c1', { title: 'Alpha batch', parentId: 'local_idle' }),
+      app('c2', { title: 'Zeta batch', parentId: 'local_idle' }),
+    ])
+    expect(rows.map(r => r.title)).not.toContain('Plan the refresh')
+    const groups = groupsOf(sectionsOf(rows).working)
+    expect(drawnOf(groups)).toEqual([
+      ['Plan the refresh', '1 Alpha batch', '1 Zeta batch'],
+      [null, '0 Middle'],
+    ])
+    expect(groups[0]?.header).toEqual({ parentId: 'local_idle', title: 'Plan the refresh', isSelf: false })
+    expect(groups[0]?.rows.map(p => p.indent)).toEqual([INDENT_CELLS, INDENT_CELLS])
+  })
+
+  test('counts as a level: a grandchild is two in, and a deeper row no further', () => {
+    const rows = boardOf([
+      app('idle', { title: 'Plan the refresh', state: 'idle' }),
+      app('c', { title: 'Child', parentId: 'local_idle' }),
+      app('g', { title: 'Grandchild', parentId: 'local_c' }),
+      app('gg', { title: 'Great-grandchild', parentId: 'local_g' }),
+      app('c2', { title: 'Second child', parentId: 'local_idle' }),
+    ])
+    const [group] = groupsOf(sectionsOf(rows).working)
+    expect(group?.header?.title).toBe('Plan the refresh')
+    expect(group?.rows.map(p => [p.row.title, p.depth, p.indent])).toEqual([
+      ['Child', 1, 2],
+      ['Grandchild', 2, 4],
+      ['Great-grandchild', 3, 4],
+      ['Second child', 1, 2],
+    ])
+  })
+
+  test('gets a header in the section of a child whose parent is shown in another', () => {
+    const rows = boardOf([
+      app('p', { title: 'Waiting parent', state: 'needs_input' }),
+      app('c', { title: 'Child', parentId: 'local_p' }),
+      app('g', { title: 'Grandchild', parentId: 'local_c' }),
+      app('d', { title: 'Finished child', state: 'unread', parentId: 'local_p' }),
+    ])
+    const { urgent, working, done } = sectionsOf(rows)
+    // Where the parent has its row, nothing stands in for it.
+    expect(drawnOf(groupsOf(urgent))).toEqual([[null, '0 Waiting parent']])
+    expect(drawnOf(groupsOf(working))).toEqual([['Waiting parent', '1 Child', '2 Grandchild']])
+    expect(drawnOf(groupsOf(done))).toEqual([['Waiting parent', '1 Finished child']])
+  })
+
+  test('a parent shown in the section is drawn as before, with no header', () => {
+    const rows = boardOf([app('p', { title: 'Parent' }), app('c', { title: 'Child', parentId: 'local_p' })])
+    expect(drawnOf(groupsOf(sectionsOf(rows).working))).toEqual([[null, '0 Parent', '1 Child']])
+  })
+
+  test('a parent whose title is unknown leaves its child at the left edge', () => {
+    const rows = boardOf([
+      app('c', { title: 'Orphan', parentId: 'local_gone' }),
+      app('u', { title: 'Untitled parent', parentId: 'local_blank' }),
+      app('blank', { title: null, state: 'idle' }),
+    ])
+    expect(drawnOf(groupsOf(sectionsOf(rows).working))).toEqual([[null, '0 Orphan'], [null, '0 Untitled parent']])
+    // A row drawn from state an earlier version left has no title to show either.
+    const [row] = boardOf([app('idle', { state: 'idle' }), app('c', { parentId: 'local_idle' })])
+    const { parentTitle: _, isParentSelf: __, ...old } = row ?? ({} as BoardRow)
+    expect(drawnOf(groupsOf([old as BoardRow]))).toEqual([[null, '0 c']])
+  })
+
+  test("the pane's own session, idle, heads the sessions it started and says it is here", () => {
+    const rows = boardOf(
+      [
+        app('self', { title: 'Orchestrate the refresh', state: 'idle' }),
+        app('c1', { title: 'Batch one', parentId: 'local_self' }),
+        app('c2', { title: 'Batch two', parentId: 'local_self' }),
+      ],
+      'local_self',
+    )
+    const [group] = groupsOf(sectionsOf(rows).working)
+    expect(group?.header).toEqual({ parentId: 'local_self', title: 'Orchestrate the refresh', isSelf: true })
+    expect(group?.rows.map(p => p.row.title)).toEqual(['Batch one', 'Batch two'])
+    expect(headerLine(group?.header ?? { parentId: '', title: '', isSelf: false }, STRINGS.en, 53)).toBe('Orchestrate the refresh · here')
+    expect(headerLine(group?.header ?? { parentId: '', title: '', isSelf: false }, STRINGS['zh-TW'], 53)).toBe('Orchestrate the refresh · 這裡')
+    // Finished and so not listed itself, it still heads the finished ones it started.
+    const done = boardOf([app('self', { title: 'Orchestrate', state: 'unread' }), app('d', { title: 'Batch', state: 'unread', parentId: 'local_self' })], 'local_self')
+    expect(drawnOf(groupsOf(sectionsOf(done).done.filter(r => !r.isSelf)))).toEqual([['Orchestrate', '1 Batch']])
+  })
+
+  test('two rows that name each other get no header', () => {
+    const [a, b] = boardOf([app('a', { parentId: 'local_b' }), app('b', { parentId: 'local_a' })])
+    expect(drawnOf(groupsOf(sectionsOf(a === undefined || b === undefined ? [] : [a, b]).working))).toEqual([[null, '0 a', '1 b']])
+  })
+
+  test('its line fits every width, the mark and the room for Go kept', () => {
+    const titles = ['Plan', 'Refresh the session board for Claude Code 2.1.353 and release it', '把 session 看板翻新到新版並補上階層縮排、真實進度與發佈前的所有收尾工作']
+    for (const language of LANGUAGES) {
+      const s = STRINGS[language]
+      for (const cols of WIDTHS) {
+        for (const title of titles) {
+          for (const isSelf of [false, true]) {
+            for (const control of [0, 8]) {
+              const line = headerLine({ parentId: 'local_p', title, isSelf }, s, cols, control)
+              expect([title, cols, textWidth(line) + control <= cols]).toEqual([title, cols, true])
+              expect(line.endsWith(` · ${s.here}`)).toBe(isSelf)
+              expect(line.startsWith(title.slice(0, 4))).toBe(true)
+            }
+          }
+        }
+      }
+    }
+    expect(headerLine({ parentId: 'local_p', title: titles[2] ?? '', isSelf: false }, STRINGS['zh-TW'], 38, 8)).toBe('把 session 看板翻新到新版並補…')
+    expect(headerLine({ parentId: 'local_p', title: titles[2] ?? '', isSelf: true }, STRINGS['zh-TW'], 38)).toBe('把 session 看板翻新到新版並補… · 這裡')
   })
 })

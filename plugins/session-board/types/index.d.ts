@@ -252,6 +252,8 @@ export type BoardRow = {
    * state an earlier version left.
    */
   parentTitle?: string | null
+  /** That session is the one whose board this is. Absent as `parentTitle` is. */
+  isParentSelf?: boolean
   /** A linked session's short name. */
   name: string | null
   hasMod: boolean
